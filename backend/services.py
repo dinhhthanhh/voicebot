@@ -568,15 +568,14 @@ class SmartTurnDetector:
         """Tiền xử lý tối đa 8 giây âm thanh cuối và chạy suy luận ONNX đồng bộ."""
         if self.session is None or self.feature_extractor is None:
             return 0.0
-        # Cắt tối đa 8 giây cuối và căn chẵn byte (PCM 16-bit) trước khi chuyển sang float32
+        # Cắt tối đa 8 giây cuối trước khi chuyển sang float32
         max_samples = 8 * sample_rate
         max_bytes = max_samples * 2
         if len(audio_bytes) > max_bytes:
             audio_bytes = audio_bytes[-max_bytes:]
-        even_len = len(audio_bytes) & ~1
-        if even_len == 0:
+        if not audio_bytes:
             return 0.0
-        audio_f32 = np.frombuffer(audio_bytes[:even_len], dtype=np.int16).astype(np.float32) / 32768.0
+        audio_f32 = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         # Chuẩn hóa zero-mean, unit-variance trước khi pad trái đúng yêu cầu của Smart Turn v3.2
         mean = np.mean(audio_f32)
         centered = audio_f32 - mean

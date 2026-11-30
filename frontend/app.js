@@ -432,9 +432,8 @@ registerProcessor('mic-processor', MicProcessor);
     }
 
     function playPcm(arrayBuf) {
-        const evenLen = arrayBuf ? arrayBuf.byteLength & ~1 : 0;
-        if (!audioCtx || discarding || evenLen < 2) return;
-        const i16 = new Int16Array(arrayBuf, 0, evenLen / 2);
+        if (!audioCtx || discarding || !arrayBuf || arrayBuf.byteLength < 2) return;
+        const i16 = new Int16Array(arrayBuf);
         const audioBuf = audioCtx.createBuffer(1, i16.length, ttsSampleRate);
         const channelData = audioBuf.getChannelData(0);
         for (let i = 0; i < i16.length; i++) channelData[i] = i16[i] / 32768;

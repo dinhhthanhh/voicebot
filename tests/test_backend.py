@@ -1488,7 +1488,7 @@ async def test_safe_send_handles_disconnect_and_close_message_errors():
         assert session.closed is True
 
 
-def test_smart_turn_sync_predict_handles_odd_and_oversized_buffer():
+def test_smart_turn_sync_predict_handles_oversized_and_empty_buffer():
     class FakeExt:
         def __call__(self, audio, **_kwargs):
             assert len(audio) == 8 * 16000
@@ -1502,10 +1502,10 @@ def test_smart_turn_sync_predict_handles_odd_and_oversized_buffer():
     detector.feature_extractor = FakeExt()  # type: ignore
     detector.session = FakeSession()  # type: ignore
 
-    # > 8s + odd byte count (256000 + 3201)
-    prob = detector._sync_predict(b"\x01\x02" * (128000 + 1600) + b"\x03", sample_rate=16000)
+    # > 8s (256000 + 3200 bytes)
+    prob = detector._sync_predict(b"\x01\x02" * (128000 + 1600), sample_rate=16000)
     assert abs(prob - 0.85) < 1e-5
-    assert detector._sync_predict(b"\x01", sample_rate=16000) == 0.0
+    assert detector._sync_predict(b"", sample_rate=16000) == 0.0
 
 
 @pytest.mark.anyio
