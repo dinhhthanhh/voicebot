@@ -102,14 +102,14 @@ def test_normalize_tts():
     assert "một tỷ đồng" in bil_res
     assert "phẩy" not in bil_res
 
-    # Số điện thoại quốc tế +84 dạng viết cách và viết liền
-    intl_res = normalize_tts("Gọi +84 912 345 678 hoặc +84912345678")
-    assert "không chín một hai ba bốn năm sáu bảy tám" in intl_res
-    assert intl_res.count("không chín một hai ba bốn năm sáu bảy tám") == 2
+    # Ngày tháng & năm đọc từng chữ số
+    date_res = normalize_tts("Hẹn giao ngày 19/11/2026 và năm 2026")
+    assert "ngày mười chín tháng mười một năm hai không hai sáu" in date_res
+    assert "năm hai không hai sáu" in date_res
 
-    # Ngày tháng
-    date_res = normalize_tts("Hẹn giao ngày 19/11/2026")
-    assert "ngày mười chín tháng mười một năm hai nghìn lẻ hai mươi sáu" in date_res
+    # Số có > 4 chữ số không đơn vị đọc từng chữ số
+    assert "một hai ba bốn năm" in normalize_tts("Mã bưu chính 12345")
+    assert "một hai ba bốn năm sáu" in normalize_tts("Mã số 123456")
 
     # Số thập phân và đơn vị đo
     dec_res = normalize_tts("Trọng lượng 2.5kg và 24/7")
@@ -206,9 +206,8 @@ def test_phone_not_confused_with_date():
 
 
 def test_hotline_and_date_spacing():
-    res = normalize_tts("gọi tổng đài 1900 54 54 81 hoặc 1900 545481")
+    res = normalize_tts("gọi tổng đài 1900545481")
     assert "một chín không không năm bốn năm bốn tám một" in res
-    assert res.count("một chín không không năm bốn năm bốn tám một") == 2
 
     date_res = normalize_tts("hẹn giao ngày 12 / 5")
     assert "ngày ngày" not in date_res

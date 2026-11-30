@@ -1,9 +1,9 @@
-"""Module xử lý văn bản và chuẩn hóa phát âm tiếng Việt cho Voicebot.
+"""Module xử lý văn bản và chuẩn hóa phát âm tiếng Việt cho Voicebot VNPost.
 
 Nhiệm vụ chính:
 - Lọc từ đệm đơn thuần (`is_filler`) để tránh gọi LLM vô ích.
 - Làm sạch ký hiệu Markdown (`clean_md`) giữ văn bản đàm thoại tự nhiên.
-- Chuẩn hóa văn bản sang lời nói tự nhiên (`normalize_tts`, `split_tts`) cho Zero-TTS.
+- Chuẩn hóa số liệu, ngày giờ, SĐT/tổng đài, biểu cước, kích thước, mã vận đơn và tên dịch vụ (`normalize_tts`, `split_tts`).
 - Tách câu và gom nhịp streaming từ LLM (`TTSStreamer`).
 """
 
@@ -18,50 +18,32 @@ from backend.config import settings
 # =============================================================================
 # 1. Lọc từ đệm nhận dạng giọng nói (ASR Filler Filter)
 # =============================================================================
-FILLER_WORDS = {
-    "ừ", "ừm", "ờ", "ờm", "à", "ư", "hử", "hả", "ơ", "ớ", "ể",
-}
-_CLEAN_RE = re.compile(r"[^\w\s]")
-_MULTI_FILLERS_RE = re.compile(r"\b(à mà|ừ thì|ờ thì)\b", re.IGNORECASE)
+FILLER_WORDS = {"ừ", "ừm", "ờ", "ờm", "à", "ư", "hử", "hả", "ơ", "ớ", "ể"}
+_FILLER_RE = re.compile(r"\b(?:à\s+mà|ừ\s+thì|ờ\s+thì)\b|[^\w\s]+")
 
 
 def is_filler(text: str) -> bool:
-    """Kiểm tra transcript đầu vào có rỗng hoặc chỉ toàn từ đệm (ừ, à, ờ...) hay không.
-
-    Dùng sau bước STT để trả câu nhắc ngắn qua TTS thay vì tốn lượt gọi LLM.
-    """
-    # Loại bỏ dấu câu, gom khoảng trắng và quy các cụm từ đệm ghép về một token chuẩn
-    collapsed = " ".join(_CLEAN_RE.sub(" ", text.lower()).split())
-    return not collapsed or all(
-        w in FILLER_WORDS for w in _MULTI_FILLERS_RE.sub("ừ", collapsed).split()
-    )
+    """Kiểm tra transcript đầu vào có rỗng hoặc chỉ toàn từ đệm (ừ, à, ờ...) hay không."""
+    return all(w in FILLER_WORDS for w in _FILLER_RE.sub(" ", text.lower()).split())
 
 
 # =============================================================================
 # 2. Làm sạch Markdown cho kênh thoại (Markdown Cleaner)
 # =============================================================================
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^\)]+\)")                  # [text](url) -> text
-_URL_RE = re.compile(r"\(\s*https?://[^\s)]+\s*\)|https?://\S+")  # URL độc lập (gồm cả cặp ngoặc bao ngoài nếu có) -> khoảng trắng
-_INLINE_MARK_RE = re.compile(r"[*_`~#]+")                   # Ký hiệu định dạng *, _, `, ~, #
-_PREFIX_BULLET_RE = re.compile(r"^(?:[-*+•]|\d+[.)])\s+")  # Gạch đầu dòng hoặc số thứ tự đầu câu
+_MD_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)|\(\s*https?://[^\s)]+\s*\)|https?://\S+|[*_`~#]+")
+_BULLET_RE = re.compile(r"^(?:[-+•>]|[0-9]+[.)])\s+")
 
 
 def clean_md(text: str) -> str:
-    """Làm sạch ký hiệu Markdown, link, URL và gạch đầu dòng để tạo câu thoại tự nhiên cho TTS.
-
-    Lưu ý: Chỉ xóa số thứ tự ở đầu chuỗi (`^`) để tránh mất số ở giữa câu (vd: 'Mục 1. Gửi hàng').
-    """
+    """Làm sạch ký hiệu Markdown, ảnh/link, URL, trích dẫn và gạch đầu dòng."""
     if not text:
         return ""
-    s = _MD_LINK_RE.sub(r"\1", text)          # Giữ lại phần chữ hiển thị của link Markdown
-    s = _URL_RE.sub(" ", s)                   # Bỏ URL thô vì TTS không đọc tự nhiên được
-    s = _INLINE_MARK_RE.sub("", s)            # Bỏ ký tự in đậm, nghiêng, code, tiêu đề
-    s = _PREFIX_BULLET_RE.sub("", s.lstrip()) # Bỏ bullet đầu dòng sau khi đã xóa dấu * inline
-    return " ".join(s.split())
+    s = _MD_RE.sub(lambda m: m.group(1) or (" " if m.group(0).startswith(("http", "(")) else ""), text)
+    return " ".join(_BULLET_RE.sub("", s.lstrip()).split())
 
 
 # =============================================================================
-# 3. Chuẩn hóa phát âm tiếng Việt cho TTS (TTS Normalization & Splitting)
+# 3. Chuẩn hóa phát âm tiếng Việt cho TTS (5 regex gọn)
 # =============================================================================
 DIGITS_VI = {
     "0": "không", "1": "một", "2": "hai", "3": "ba", "4": "bốn",
@@ -75,197 +57,167 @@ LETTERS_VI = {
     "Y": "y", "Z": "dét",
 }
 UNITS_VI = {
-    "kg": "ki lô gam", "g": "gam", "km": "ki lô mét", "m": "mét",
-    "cm": "xen ti mét", "mm": "mi li mét", "m2": "mét vuông", "m²": "mét vuông",
-    "m3": "mét khối", "m³": "mét khối", "ha": "héc ta", "đ": "đồng",
-    "đồng": "đồng", "vnd": "đồng", "vnđ": "đồng", "k": "nghìn", "%": "phần trăm",
-    "h": "giờ", "hr": "giờ",
+    "kg": "ki lô gam", "g": "gam", "gr": "gam",
+    "km": "ki lô mét", "m": "mét", "cm": "xen ti mét", "mm": "mi li mét",
+    "ml": "mi li lít", "l": "lít",
+    "đ": "đồng", "đồng": "đồng", "vnd": "đồng", "vnđ": "đồng",
+    "k": "nghìn", "tr": "triệu", "usd": "đô la mỹ",
+    "%": "phần trăm", "h": "giờ", "p": "phút",
 }
-# Chỉ khớp đúng chữ hoa để tránh nhầm đơn vị viết thường ("5g" = 5 gam, "4k" = 4 nghìn)
-SHORT_TECH_TERMS = {
-    "5G": "năm gờ", "4G": "bốn gờ", "3G": "ba gờ", "2G": "hai gờ",
-    "3D": "ba đê", "2D": "hai đê", "4K": "bốn ca", "8K": "tám ca",
+BRANDS_VI = {
+    "my vietnam post": "mai việt nam pốt",
+    "vietnam post": "việt nam pốt",
+    "vnpost.vn": "vi en pốt chấm vê en",
+    "vnpost": "vi en pốt",
+    "ems": "e mờ ét",
+    "cod": "xê ô đê",
 }
 _ALNUM_VI = {**DIGITS_VI, **LETTERS_VI}
 _UNIT_PAT = "|".join(re.escape(u) for u in sorted(UNITS_VI, key=len, reverse=True))
+_BRAND_PAT = "|".join(re.escape(k) for k in sorted(BRANDS_VI, key=len, reverse=True))
+_END = r"(?=$|[\s.,;:!?)\]}'\"”’…–-])"
+_D, _M, _Y = r"(?:0?[1-9]|[12][0-9]|3[01])", r"(?:0?[1-9]|1[0-2])", r"(?:19|20)[0-9]{2}"
 
-# Các đơn vị thời lượng/đo lường/tiền/số lượng đứng sau sẽ chặn nhận diện nhầm thành ngày tháng
-_NON_DATE_UNITS_PAT = (
-    r"ngày|giờ|h|hr|phút|giây|tuần|tháng|năm|"
-    r"kg|g|gam|km|m|cm|mm|m2|m²|m3|m³|ha|lít|ml|"
-    r"đồng|đ|vnd|vnđ|k|nghìn|ngàn|triệu|tỷ|tỉ|%|"
-    r"đơn|kiện|hộp|gói|lần|cái|chiếc|bưu|tấn|tạ|yến"
-)
-_NOT_DATE_FOLLOWERS = rf"(?!\s*(?:{_NON_DATE_UNITS_PAT})(?=[\s.,;!?)]|$))(?!\s*[/.-]\s*\d)"
-_RANGE_NUM = r"(?:[1-9]\d{0,2}(?:[.,]\d{3})+|[1-9]\d*(?:[.,]\d+)?|0[.,]\d+|0)"
+# 1) Tên dịch vụ & website hiển thị nguyên bản trên UI nhưng cần phiên âm cho Zero-TTS
+BRAND_RE = re.compile(rf"\b({_BRAND_PAT})\b", re.IGNORECASE)
 
-# Regex nhận diện SĐT & hotline (chạy trước ngày tháng để không cắt nhầm SĐT có dấu chấm/gạch)
-HOTLINE_RE = re.compile(r"\b(1[89]00)(?:[\s.-]+(\d{2,6})){1,3}\b")
-PHONE_INTL_RE = re.compile(r"(?:\+84|(?<=\s)84)[\s.-]*(\d{2,3})[\s.-]*(\d{3,4})[\s.-]*(\d{3,4})\b")
-PHONE_LOCAL_RE = re.compile(r"(?<![\d.,])(?:\(0(\d{2,3})\)|\b(0[1-9]\d{1,2}))[\s.-]+(\d{3,4})[\s.-]+(\d{3,4})\b")
-
-# Regex nhận diện ngày tháng và khoảng ngày (tách rõ với số thập phân "." và khoảng giá trị "-")
-DATE_DMY_RE = re.compile(
-    rf"(?:\bngày\s+)?(0?[1-9]|[12]\d|3[01])\s*[/.-]\s*(0?[1-9]|1[0-2])\s*[/.-]\s*((?:19|20)\d{{2}})\b{_NOT_DATE_FOLLOWERS}",
-    re.IGNORECASE,
-)
-DATE_RANGE_DM_RE = re.compile(
-    rf"(?:\bngày\s+)?(0?[1-9]|[12]\d|3[01])\s*[-–]\s*(0?[1-9]|[12]\d|3[01])\s*/\s*(0?[1-9]|1[0-2])(?:\s*/\s*((?:19|20)\d{{2}}))?\b{_NOT_DATE_FOLLOWERS}",
-    re.IGNORECASE,
-)
-DATE_PAIR_RANGE_RE = re.compile(
-    rf"(?:\bngày\s+)?(0?[1-9]|[12]\d|3[01])\s*/\s*(0?[1-9]|1[0-2])\s*[-–]\s*(0?[1-9]|[12]\d|3[01])\s*/\s*(0?[1-9]|1[0-2])(?:\s*/\s*((?:19|20)\d{{2}}))?\b{_NOT_DATE_FOLLOWERS}",
-    re.IGNORECASE,
-)
-MONTH_YEAR_RE = re.compile(r"\btháng\s+(\d{1,2})\s*[/.-]\s*(\d{4})\b", re.IGNORECASE)
-# Dấu "-" chỉ coi là ngày/tháng khi đứng sau "ngày"/"hôm"; sau "từ/giao/dự kiến..." chỉ nhận "/" để tránh nhầm "2-3 ngày", "5-10 kg"
-DATE_PREP_DM_RE = re.compile(
-    rf"\b(?:(ngày|hôm)\s+(0?[1-9]|[12]\d|3[01])\s*[/-]\s*(0?[1-9]|1[0-2])|(vào|từ|đến|hạn|lễ|đợt|trước|sau|giao|dự kiến)\s+(0?[1-9]|[12]\d|3[01])\s*/\s*(0?[1-9]|1[0-2]))\b{_NOT_DATE_FOLLOWERS}",
-    re.IGNORECASE,
-)
-STANDALONE_DATE_DM_RE = re.compile(
-    rf"\b(1[3-9]|2\d|3[01])\s*/\s*(0?[1-9]|1[0-2])\b{_NOT_DATE_FOLLOWERS}"
-)
-
-# Regex khoảng giá trị/thời gian (2-3 ngày, 1.5-3.5 kg, 15.000đ - 20.000đ) và xử lý token số
-_OPT_UNIT_PAT = rf"(?:\s*(?:{_UNIT_PAT}))?"
-VALUE_RANGE_RE = re.compile(
-    rf"(?<![A-Za-z0-9/.,-])({_RANGE_NUM}{_OPT_UNIT_PAT})\s*[-–]\s*({_RANGE_NUM})(?=$|[\s.,;!?)]|(?:{_UNIT_PAT})(?=[\s.,;!?)]|$))",
-    re.IGNORECASE,
-)
-DECIMAL_SEP_RE = re.compile(r"[.,]")
-UNIT_TOKEN_RE = re.compile(r"^([0-9][0-9.,]*)([a-zA-ZđĐ%²³]+[23]?|đồng)$", re.IGNORECASE)
-TTS_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9.,²³]*\d)[A-Za-z0-9.,²³]+(?:%|[đĐ](?:ồng)?|vnd|vnđ)?", re.IGNORECASE)
-
-_ALNUM_MIX_RE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)")
-_THOUSANDS_RE = re.compile(r"[1-9]\d{0,2}(?:\.\d{3})+|[1-9]\d{0,2}(?:,\d{3}){2,}")
-_THOUSANDS_CURRENCY_RE = re.compile(r"[1-9]\d{0,2}[.,]\d{3}")
-_DECIMAL_RE = re.compile(r"\d+[.,]\d+")
-_SUPPORT_24_7_RE = re.compile(r"\b24\s*/\s*7\b")
-_ADDRESS_SLASH_RE = re.compile(r"\b(số|ngõ|ngách|hẻm|địa chỉ)\s+(\d+)\s*/\s*(\d+)\b", re.IGNORECASE)
-_NON_DIGIT_RE = re.compile(r"\D")
-_NUM_SLASH_NUM_RE = re.compile(r"(?<=\d)\s*/\s*(?=\d)")
-_SPACED_THOUSANDS_UNIT_RE = re.compile(
-    rf"\b(\d{{1,3}}(?:\s\d{{3}})+)(?=\s*(?:{_UNIT_PAT})(?=[.,;!?]|\s|$))",
-    re.IGNORECASE,
-)
-_NUM_SPACE_UNIT_RE = re.compile(
-    rf"\b([0-9][0-9.,]*)\s+({_UNIT_PAT})(?=[.,;!?]|\s|$)",
+# 2) Giờ (7h30p, 07:30, 18:00), ngày (19/11/2026, ngày 15/10, 05/2026, năm 2026) và 24/7
+DATE_TIME_RE = re.compile(
+    rf"\b([01]?[0-9]|2[0-3])\s*(?:[Hh]|:)\s*([0-5][0-9])(?:[Pp]\b|\b)"
+    rf"|\b(?:ngày\s+)?({_D})\s*[/.-]\s*({_M})\s*[/.-]\s*({_Y}){_END}"
+    rf"|\bngày\s+({_D})\s*/\s*({_M}){_END}"
+    rf"|\b(?:tháng\s+({_M})\s*[/.-]\s*|({_M})\s*/\s*|năm\s+)({_Y}){_END}"
+    rf"|\b(24\s*/\s*7)\b",
     re.IGNORECASE,
 )
 
+# 3) Tổng đài & SĐT VNPost: 1900-545481, 1900 54 54 81, (+84) 24..., 024 3768 9363, 0912.345.678
+PHONE_RE = re.compile(
+    rf"(?:\(?\+[0-9]+\)?|\(0[0-9]+\)|\b0[0-9]+|\b1[89]00)(?:[\s.-][0-9]+){{1,3}}\b"
+    rf"(?!\s*(?:{_UNIT_PAT}){_END})",
+    re.IGNORECASE,
+)
 
-# --- Các hàm nhánh nhỏ hỗ trợ cho normalize_tts ---
-def _read_int(tok: str, has_unit: bool = False) -> str:
-    """Đọc số nguyên: tách từng chữ số nếu là SĐT/mã dài không đơn vị, ngược lại đọc thành số đếm."""
-    if (tok.startswith("0") and len(tok) > 1) or (len(tok) >= 8 and not has_unit):
-        return " ".join(DIGITS_VI.get(c, c) for c in tok)
-    return num2words(int(tok), lang="vi")
+# 4) Kích thước (30x20x10cm -> nhân), khoảng (- -> đến) và nấc cước/phân số (50.000 đồng/kg, 2/3 -> trên)
+OP_RE = re.compile(
+    rf"(?<=[0-9])\s*([x×])\s*(?=[0-9]+(?:[.,][0-9]+)?(?:\s*[x×]\s*[0-9]+(?:[.,][0-9]+)?)*(?:\s*(?:cm|mm|m))?{_END})"
+    rf"|([0-9](?:\s*(?:{_UNIT_PAT}|giờ|phút))?)\s*[-–]\s*(?=[0-9]|ngày\b|thứ\b|chủ nhật\b)"
+    rf"|([0-9]\s*(?:{_UNIT_PAT}))\s*/\s*(?:({_UNIT_PAT}){_END}|(?=\w))"
+    rf"|(?<=[0-9])\s*/\s*(?=[0-9])",
+    re.IGNORECASE,
+)
 
-
-def _read_dec(tok: str) -> str:
-    """Đọc số thập phân (giữ cả các số 0 ngay sau dấu phẩy, vd: 2.05 -> 'hai phẩy không năm')."""
-    parts = DECIMAL_SEP_RE.split(tok)
-    dec_val = parts[1].lstrip("0")
-    zero_prefix = "không " * (len(parts[1]) - len(dec_val))
-    dec_spoken = (zero_prefix + num2words(int(dec_val), lang="vi")) if dec_val else zero_prefix.strip()
-    return f"{num2words(int(parts[0]), lang='vi')} phẩy {dec_spoken}"
-
-
-def _read_token(match: re.Match[str]) -> str:
-    """Chuyển đổi một token chứa số (5G, đơn vị đo, mã vận đơn, tiền tệ, số thập phân) sang chữ đọc."""
-    raw_tok = match.group(0)
-    # Tách dấu câu cuối câu khỏi token số/thập phân (vd: "3.14." -> "3.14" + "."), giữ dấu chấm/phẩy bên trong
-    tok = raw_tok.rstrip(".,;!?")
-    punct = raw_tok[len(tok):]
-
-    if tok in SHORT_TECH_TERMS:
-        return SHORT_TECH_TERMS[tok] + punct
-
-    # Tách phần đơn vị đo nếu dính liền số (vd: "2.5kg", "25.000đồng")
-    unit = ""
-    if m_unit := UNIT_TOKEN_RE.match(tok):
-        unit_key = m_unit.group(2).lower()
-        if unit_key in UNITS_VI:
-            tok = m_unit.group(1)
-            unit = " " + UNITS_VI[unit_key]
-
-    # Mã lẫn chữ và số (mã vận đơn VN123...) -> đánh vần từng ký tự
-    if _ALNUM_MIX_RE.search(tok):
-        return " ".join(_ALNUM_VI[c] for c in tok.upper() if c in _ALNUM_VI) + unit + punct
-
-    # Số nguyên ASCII thuần (tránh nhầm chữ số mũ ², ³ của Python str.isdigit)
-    if tok.isascii() and tok.isdigit():
-        return _read_int(tok, has_unit=bool(unit)) + unit + punct
-
-    # Số phân tách hàng nghìn (vd: 25.000 đồng, 1.000.000.000)
-    if _THOUSANDS_RE.fullmatch(tok) or (
-        unit in (" đồng", " nghìn") and _THOUSANDS_CURRENCY_RE.fullmatch(tok)
-    ):
-        return num2words(int(DECIMAL_SEP_RE.sub("", tok)), lang="vi") + unit + punct
-
-    if _DECIMAL_RE.fullmatch(tok):
-        return _read_dec(tok) + unit + punct
-
-    return raw_tok
+# 5) Token số + đơn vị đo, tiền cách khoảng (100 000 đồng), số >= 5 chữ số và mã vận đơn / tên dịch vụ gắn số
+TOKEN_RE = re.compile(
+    rf"(?<![A-Za-z0-9.,])(\+)?(?:"
+    rf"(?P<num>[0-9]{{1,3}}(?:\s[0-9]{{3}})+(?=\s*(?:{_UNIT_PAT}){_END})|[0-9]+(?:[.,][0-9]+)*)"
+    rf"(?:\s*(?P<unit>{_UNIT_PAT}))?"
+    rf"|(?P<code>(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]+)"
+    rf"){_END}",
+    re.IGNORECASE,
+)
+_INLINE_NUM_RE = re.compile(r"[0-9]+")
 
 
-def _read_prep_date(match: re.Match[str]) -> str:
-    """Đọc cụm ngày/tháng có giới từ đi trước mà không lặp từ 'ngày'."""
-    prep = match.group(1) or match.group(4)
-    day = int(match.group(2) or match.group(5))
-    month = int(match.group(3) or match.group(6))
-    prefix = "" if prep.lower() == "ngày" else f"{prep} "
-    return f"{prefix}ngày {day} tháng {month}"
+# --- Các hàm nhánh hỗ trợ ---
+def _read_digits(tok: str) -> str:
+    """Đọc từng chữ số từ trái sang phải (vd: 2026 -> 'hai không hai sáu')."""
+    return " ".join(DIGITS_VI.get(c, c) for c in tok)
+
+
+def _format_date_time(m: re.Match[str]) -> str:
+    """Chuẩn hóa giờ (7h30p, 07:30), ngày (DD/MM/YYYY, ngày DD/MM, MM/YYYY, năm YYYY) và 24/7."""
+    h, mins, d, mon, y, dm_d, dm_m, my1, my2, my_y, h24 = m.groups()
+    if h24:
+        return "hai tư trên bảy"
+    if h is not None:
+        m_int = int(mins)
+        return f"{int(h)} giờ" if m_int == 0 else (f"{int(h)} giờ không {m_int}" if m_int < 10 else f"{int(h)} giờ {m_int}")
+    if d:
+        return f"ngày {int(d)} tháng {int(mon)} năm {_read_digits(y)}"
+    if dm_d:
+        return f"ngày {int(dm_d)} tháng {int(dm_m)}"
+    my_m = my1 or my2
+    return (f"tháng {int(my_m)} " if my_m else "") + f"năm {_read_digits(my_y)}"
+
+
+def _format_phone(m: re.Match[str]) -> str:
+    """Đọc từng chữ số cho SĐT, mã vùng quốc tế và tổng đài 1800/1900."""
+    raw = m.group(0)
+    digits = "".join(c for c in raw if c.isdigit())
+    return raw if len(digits) < 5 else ("cộng " if "+" in raw else "") + _read_digits(digits)
+
+
+def _format_op(m: re.Match[str]) -> str:
+    """Đọc kích thước ('nhân'), khoảng ('đến') và nấc cước/phân số ('trên')."""
+    if m.group(1):
+        return " nhân "
+    if m.group(2):
+        return f"{m.group(2)} đến "
+    if m.group(3):
+        return f"{m.group(3)} trên {UNITS_VI[m.group(4).lower()] if m.group(4) else ''}"
+    return " trên "
+
+
+def _is_thousands(tok: str, unit: str) -> bool:
+    """Kiểm tra số phân tách hàng nghìn (vd: 25.000, 1.000.000, 25,000 đồng)."""
+    if "." in tok and "," in tok:
+        return False
+    sep = "." if "." in tok else ","
+    parts = tok.split(sep)
+    return (
+        not parts[0].startswith("0")
+        and len(parts[0]) <= 3
+        and all(len(p) == 3 for p in parts[1:])
+        and (sep == "." or len(parts) >= 3 or unit in (" đồng", " nghìn", " triệu", " đô la mỹ"))
+    )
+
+
+def _read_dec(left: str, right: str) -> str:
+    """Đọc số thập phân (giữ các số 0 ngay sau dấu phẩy, vd: 2.05 -> 'hai phẩy không năm')."""
+    dec_val = right.lstrip("0")
+    zeros = "không " * (len(right) - len(dec_val))
+    return f"{num2words(int(left), lang='vi')} phẩy {zeros + num2words(int(dec_val), lang='vi') if dec_val else zeros.strip()}"
+
+
+def _read_token(m: re.Match[str]) -> str:
+    """Đọc token số, đơn vị bưu chính, mã vận đơn hoặc tên dịch vụ gắn số."""
+    if code := m.group("code"):
+        if code.isupper() or sum(c.isdigit() for c in code) >= 5:
+            return " ".join(_ALNUM_VI[c] for c in code.upper() if c in _ALNUM_VI)
+        return " ".join(_INLINE_NUM_RE.sub(lambda d: f" {num2words(int(d.group(0)), lang='vi')} ", code).split())
+    plus = "cộng " if m.group(1) else ""
+    num = m.group("num").replace(" ", "")
+    unit = f" {UNITS_VI[m.group('unit').lower()]}" if m.group("unit") else ""
+    if num.isdigit():
+        if plus or (num.startswith("0") and len(num) > 1) or (len(num) > 4 and not unit):
+            return plus + _read_digits(num) + unit
+        return num2words(int(num), lang="vi") + unit
+    if _is_thousands(num, unit):
+        return num2words(int(num.replace(".", "").replace(",", "")), lang="vi") + unit
+    if num.count(".") + num.count(",") == 1:
+        return _read_dec(*num.split("." if "." in num else ",")) + unit
+    return m.group(0)
 
 
 # --- Các hàm chính xử lý TTS ---
 def normalize_tts(text: str) -> str:
-    """Chuẩn hóa toàn bộ câu văn bản sang chữ phát âm tự nhiên cho Zero-TTS.
-
-    Thứ tự ưu tiên:
-    1. Hotline & SĐT (+84, nội hạt) để tránh bị quy tắc ngày tháng hoặc khoảng số cắt nhầm.
-    2. Cụm đặc biệt (24/7, địa chỉ ngõ/hẻm có dấu xuyệt).
-    3. Khoảng ngày và ngày tháng hợp lệ (chặn trùng với khoảng thời gian và giá trị giao hàng).
-    4. Khoảng giá trị/thời gian (A-B -> A đến B) và phân số (A/B -> A trên B).
-    5. Gom số cách hàng nghìn, ghép đơn vị đo và đọc từng token số qua `_read_token`.
-    """
-    text = HOTLINE_RE.sub(lambda m: " ".join(DIGITS_VI[c] for c in _NON_DIGIT_RE.sub("", m.group(0))), text)
-    text = PHONE_INTL_RE.sub(r"0\1\2\3", text)
-    text = PHONE_LOCAL_RE.sub(lambda m: f"{'0' + m.group(1) if m.group(1) else m.group(2)}{m.group(3)}{m.group(4)}", text)
-    text = _SUPPORT_24_7_RE.sub("hai tư trên bảy", text)
-    text = _ADDRESS_SLASH_RE.sub(r"\1 \2 xuyệt \3", text)
-    text = DATE_PAIR_RANGE_RE.sub(
-        lambda m: f"ngày {int(m.group(1))} tháng {int(m.group(2))} đến ngày {int(m.group(3))} tháng {int(m.group(4))}"
-        + (f" năm {m.group(5)}" if m.group(5) else ""),
-        text,
-    )
-    text = DATE_RANGE_DM_RE.sub(
-        lambda m: f"ngày {int(m.group(1))} đến ngày {int(m.group(2))} tháng {int(m.group(3))}"
-        + (f" năm {m.group(4)}" if m.group(4) else ""),
-        text,
-    )
-    text = DATE_DMY_RE.sub(lambda m: f"ngày {int(m.group(1))} tháng {int(m.group(2))} năm {m.group(3)}", text)
-    text = MONTH_YEAR_RE.sub(lambda m: f"tháng {int(m.group(1))} năm {m.group(2)}", text)
-    text = DATE_PREP_DM_RE.sub(_read_prep_date, text)
-    text = STANDALONE_DATE_DM_RE.sub(lambda m: f"ngày {int(m.group(1))} tháng {int(m.group(2))}", text)
-    text = VALUE_RANGE_RE.sub(r"\1 đến \2", text)
-    text = _NUM_SLASH_NUM_RE.sub(" trên ", text)
-    text = _SPACED_THOUSANDS_UNIT_RE.sub(lambda m: m.group(1).replace(" ", ""), text)
-    text = _NUM_SPACE_UNIT_RE.sub(r"\1\2", text)
-    return TTS_TOKEN_RE.sub(_read_token, text)
+    """Chuẩn hóa văn bản VNPost sang lời phát âm tự nhiên cho Zero-TTS qua đúng 5 bước regex."""
+    text = BRAND_RE.sub(lambda m: BRANDS_VI[m.group(1).lower()], text)
+    text = DATE_TIME_RE.sub(_format_date_time, text)
+    text = PHONE_RE.sub(_format_phone, text)
+    text = OP_RE.sub(_format_op, text)
+    return TOKEN_RE.sub(_read_token, text)
 
 
 def split_tts(text: str, limit: int | None = None) -> list[str]:
-    """Cắt câu quá dài thành nhiều đoạn ngắn vừa ngưỡng đọc của Zero-TTS.
-
-    Ưu tiên cắt tại dấu phẩy hoặc khoảng trắng gần `limit` nhất; nếu chuỗi liền không có
-    khoảng trắng thì cắt cứng đúng bằng `limit` ký tự.
-    """
+    """Cắt câu dài thành các đoạn vừa ngưỡng Zero-TTS (ưu tiên cắt tại dấu phẩy ở nửa sau)."""
     max_len = limit if limit is not None else settings.tts_split_limit
     parts: list[str] = []
     while len(text) > max_len:
-        cut = max(text.rfind(",", 0, max_len), text.rfind(" ", 0, max_len))
+        cut = text.rfind(",", 0, max_len)
+        if cut < max_len // 2:
+            cut = text.rfind(" ", 0, max_len)
         split_at = cut + 1 if cut > 0 else max_len
         parts.append(text[:split_at].strip())
         text = text[split_at:].strip()
@@ -279,20 +231,15 @@ def split_tts(text: str, limit: int | None = None) -> list[str]:
 # =============================================================================
 REMAINDER_NOTE = "Phần còn lại đã được hiển thị trên màn hình."
 _SENT_SPLIT_RE = re.compile(
-    r"(?<!\bTP\.)(?<!\bTp\.)"               # Tránh cắt nhầm tại "TP." (Thành phố)
-    r"(?<!\b[A-Z]\.)(?<!\bv\.v\.)(?<!\.\.)"  # Tránh cắt nhầm tại tên viết tắt, "v.v." và "..."
-    r"(?<!\b\d\.)(?<!\b\d\d\.)"              # Tránh cắt nhầm tại số thứ tự danh sách (1., 2., 10.)
-    r"(?<=[.!?…])\s+|\n+"                    # Cắt câu khi gặp dấu kết câu + khoảng trắng hoặc xuống dòng
+    r"(?<!\b[Tt][PpXxTt]\.)"                     # Tránh cắt nhầm tại TP., TX., TT.
+    r"(?<!\b[A-Z]\.)(?<!\bv\.v\.)(?<!\.\.)"      # Tránh cắt nhầm tại tên viết tắt, "v.v." và "..."
+    r"(?<!\b[0-9]\.)(?<!\b[0-9]{2}\.)"           # Tránh cắt nhầm tại số thứ tự danh sách (1., 2., 10.)
+    r"(?<=[.!?…])\s+|\n+"                        # Cắt câu khi gặp dấu kết câu + khoảng trắng hoặc xuống dòng
 )
-_HAS_WORD_RE = re.compile(r"\w")
 
 
 class TTSStreamer:
-    """Bộ tách câu và chuẩn hóa luồng văn bản thoại từ LLM sang TTS theo thời gian thực.
-
-    Quy trình cho mỗi câu hoàn chỉnh: `clean_md` -> ghép câu quá ngắn -> kiểm tra giới hạn
-    (`max_sentences`, `max_chars`) -> `normalize_tts` -> `split_tts`.
-    """
+    """Bộ tách câu và chuẩn hóa luồng văn bản thoại từ LLM sang TTS theo thời gian thực."""
 
     def __init__(
         self,
@@ -303,32 +250,24 @@ class TTSStreamer:
         self.min_chars = min_chars if min_chars is not None else settings.tts_min_chars
         self.max_sentences = max_sentences if max_sentences is not None else settings.tts_max_sentences
         self.max_chars = max_chars if max_chars is not None else settings.tts_max_chars
-        self.buf = ""         # Đoạn văn bản dở dang chưa gặp dấu ngắt câu
-        self.hold = ""        # Câu quá ngắn (< min_chars) tạm giữ để ghép với câu kế tiếp
-        self.sent_count = 0   # Số câu đã xuất cho TTS trong lượt hiện tại
-        self.total_chars = 0  # Tổng số ký tự đã xuất cho TTS trong lượt hiện tại
-        self.capped = False   # Cờ báo đã chạm ngưỡng đọc tối đa
+        self.buf = ""
+        self.hold = ""
+        self.sent_count = 0
+        self.total_chars = 0
+        self.capped = False
 
-    # --- Hàm nhánh hỗ trợ ---
     @staticmethod
     def _format(sentences: list[str]) -> list[str]:
-        """Chuẩn hóa phát âm và chia đoạn đọc cho danh sách câu đã chốt."""
-        return [
-            chunk
-            for s in sentences
-            for chunk in split_tts(normalize_tts(s))
-        ]
+        return [chunk for s in sentences for chunk in split_tts(normalize_tts(s))]
 
     def _emit(self, text: str, out: list[str], end: bool = False) -> None:
-        """Làm sạch Markdown, ghép câu ngắn bị giữ (`hold`) và kiểm tra giới hạn capping."""
         if self.capped:
             return
         cleaned = clean_md(text)
-        if not _HAS_WORD_RE.search(cleaned):
+        if not any(c.isalnum() for c in cleaned):
             return
         if self.hold:
             cleaned, self.hold = f"{self.hold} {cleaned}", ""
-        # Giữ lại câu quá ngắn khi chưa kết thúc stream để TTS không bị gọi cho câu 1-2 từ
         if not end and len(cleaned) < self.min_chars:
             self.hold = cleaned
             return
@@ -342,9 +281,7 @@ class TTSStreamer:
         self.total_chars += len(cleaned)
         out.append(cleaned)
 
-    # --- Các hàm chính ---
     def flush(self) -> list[str]:
-        """Xả toàn bộ phần chữ còn nằm trong `buf` và `hold` khi LLM kết thúc stream."""
         if self.capped:
             self.buf, self.hold = "", ""
             return []
@@ -352,17 +289,12 @@ class TTSStreamer:
         if buf := self.buf:
             self.buf = ""
             self._emit(buf, out, end=True)
-        # Xóa self.hold trước khi gọi _emit để tránh _emit tự nối held với chính nó
         if held := self.hold:
             self.hold = ""
             self._emit(held, out, end=True)
         return self._format(out)
 
     def feed(self, delta: str | None = None) -> list[str]:
-        """Nạp thêm mẩu text `delta` từ LLM và trả về các đoạn đã chuẩn hóa sẵn sàng cho TTS.
-
-        Truyền `delta=None` khi kết thúc stream để tự động gọi `flush()`.
-        """
         if delta is None:
             return self.flush()
         if self.capped or not delta:
