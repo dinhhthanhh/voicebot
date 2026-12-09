@@ -5,24 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import sys
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
-# Cho phép chạy trực tiếp `python backend/main.py` khi chưa cài gói dạng editable
-_ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(_ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(_ROOT_DIR))
-
-from backend import services  # noqa: E402
-from backend.config import settings  # noqa: E402
-from backend.voice import VoiceSession  # noqa: E402
+from backend import services
+from backend.config import settings
+from backend.voice import VoiceSession
 
 logging.basicConfig(
     level=getattr(logging, settings.app_log_level.upper(), logging.INFO),
@@ -123,5 +116,4 @@ if __name__ == "__main__":
         port=settings.app_port,
         log_level=settings.app_log_level.lower(),
         reload=settings.app_reload,
-        app_dir=str(_ROOT_DIR),
     )

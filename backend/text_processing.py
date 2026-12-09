@@ -30,15 +30,36 @@ def is_filler(text: str) -> bool:
 # =============================================================================
 # 2. Làm sạch Markdown cho kênh thoại (Markdown Cleaner)
 # =============================================================================
-_MD_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)|\(\s*https?://[^\s)]+\s*\)|https?://\S+|[*_`~#]+")
+_MD_RE = re.compile(
+    r"!\[[^\]]*\]\([^)]+\)"
+    r"|\[([^\]]*)\]\([^)]+\)"
+    r"|\(\s*https?://[^\s)]+\s*\)"
+    r"|https?://(?:www\.)?([A-Za-z0-9.-]+\.[A-Za-z]{2,})\S*"
+    r"|[*_`~#]+"
+)
+_TABLE_DIV_RE = re.compile(r"(?:^|\|)\s*:?-{2,}:?\s*(?=\||$)")
 _BULLET_RE = re.compile(r"^(?:[-+•>]|[0-9]+[.)])\s+")
 
 
+def _replace_md(m: re.Match[str]) -> str:
+    """Giữ nhãn `[text](url)`, giữ tên miền của URL trần (bảo toàn dấu câu cuối) và xóa cú pháp MD."""
+    if m.group(1) is not None:
+        return m.group(1)
+    if domain := m.group(2):
+        raw = m.group(0)
+        stripped = raw.rstrip(".,;:!?)")
+        return domain + raw[len(stripped) :]
+    return " " if m.group(0).startswith("(") else ""
+
+
 def clean_md(text: str) -> str:
-    """Làm sạch ký hiệu Markdown, ảnh/link, URL, trích dẫn và gạch đầu dòng."""
+    """Làm sạch ký hiệu Markdown, ảnh/link, URL, bảng biểu, trích dẫn và gạch đầu dòng."""
     if not text:
         return ""
-    s = _MD_RE.sub(lambda m: m.group(1) or (" " if m.group(0).startswith(("http", "(")) else ""), text)
+    s = _MD_RE.sub(_replace_md, text)
+    if "|" in s:
+        s = _TABLE_DIV_RE.sub("", s).strip(" |")
+        s = re.sub(r"\s*\|\s*", ", ", s)
     return " ".join(_BULLET_RE.sub("", s.lstrip()).split())
 
 
@@ -50,7 +71,7 @@ DIGITS_VI = {
     "5": "năm", "6": "sáu", "7": "bảy", "8": "tám", "9": "chín",
 }
 LETTERS_VI = {
-    "A": "a", "B": "bê", "C": "xê", "D": "đê", "E": "e", "F": "ép",
+    "A": "a", "B": "bê", "C": "xê", "D": "đê", "Đ": "đê", "E": "e", "F": "ép",
     "G": "gờ", "H": "hát", "I": "i", "J": "giây", "K": "ca", "L": "lờ",
     "M": "mờ", "N": "nờ", "O": "o", "P": "pê", "Q": "quy", "R": "rờ",
     "S": "ét", "T": "tê", "U": "u", "V": "vê", "W": "vê kép", "X": "ích",
@@ -59,48 +80,77 @@ LETTERS_VI = {
 UNITS_VI = {
     "kg": "ki lô gam", "g": "gam", "gr": "gam",
     "km": "ki lô mét", "m": "mét", "cm": "xen ti mét", "mm": "mi li mét",
+    "m2": "mét vuông", "m²": "mét vuông", "cm2": "xen ti mét vuông", "cm²": "xen ti mét vuông",
+    "m3": "mét khối", "m³": "mét khối", "cm3": "xen ti mét khối", "cm³": "xen ti mét khối",
     "ml": "mi li lít", "l": "lít",
     "đ": "đồng", "đồng": "đồng", "vnd": "đồng", "vnđ": "đồng",
-    "k": "nghìn", "tr": "triệu", "usd": "đô la mỹ",
+    "k": "nghìn", "tr": "triệu", "tỷ": "tỷ", "usd": "đô la mỹ",
     "%": "phần trăm", "h": "giờ", "p": "phút",
 }
 BRANDS_VI = {
     "my vietnam post": "mai việt nam pốt",
     "vietnam post": "việt nam pốt",
+    "my.vnpost.vn": "mai chấm vi en pốt chấm vê en",
     "vnpost.vn": "vi en pốt chấm vê en",
+    "ems.com.vn": "e mờ ét chấm com chấm vê en",
+    "buudien.vn": "bưu điện chấm vê en",
+    "postmart.vn": "pốt mát chấm vê en",
     "vnpost": "vi en pốt",
+    "postmart": "pốt mát",
+    "postpay": "pốt pây",
+    "vpostcode": "vi pốt cốt",
     "ems": "e mờ ét",
     "cod": "xê ô đê",
+    "bđvhx": "bưu điện văn hóa xã",
+    "bccp": "bưu chính chuyển phát",
+    "bđvn": "bưu điện việt nam",
+    "bhxh": "bảo hiểm xã hội",
+    "bhyt": "bảo hiểm y tế",
+    "tthc": "thủ tục hành chính",
+    "ubnd": "ủy ban nhân dân",
+    "cccd": "căn cước công dân",
+    "cmnd": "chứng minh nhân dân",
+    "sđt": "số điện thoại",
+    "gtgt": "giá trị gia tăng",
+    "vat": "vê a tê",
+    "nđ-cp": "nghị định chính phủ",
+    "qđ": "quyết định",
+    "tp. hcm": "thành phố hồ chí minh",
+    "tp.hcm": "thành phố hồ chí minh",
+    "tphcm": "thành phố hồ chí minh",
 }
 _ALNUM_VI = {**DIGITS_VI, **LETTERS_VI}
 _UNIT_PAT = "|".join(re.escape(u) for u in sorted(UNITS_VI, key=len, reverse=True))
 _BRAND_PAT = "|".join(re.escape(k) for k in sorted(BRANDS_VI, key=len, reverse=True))
 _END = r"(?=$|[\s.,;:!?)\]}'\"”’…–-])"
+_NO_UNIT = rf"(?!\s*(?:{_UNIT_PAT}|giờ|phút|giây|ngày|tuần|tháng|năm|đơn|lần|kiện)\b)"
 _D, _M, _Y = r"(?:0?[1-9]|[12][0-9]|3[01])", r"(?:0?[1-9]|1[0-2])", r"(?:19|20)[0-9]{2}"
 
-# 1) Tên dịch vụ & website hiển thị nguyên bản trên UI nhưng cần phiên âm cho Zero-TTS
+# 1) Tên dịch vụ, website & từ viết tắt nghiệp vụ VNPost cần phiên âm cho Zero-TTS
 BRAND_RE = re.compile(rf"\b({_BRAND_PAT})\b", re.IGNORECASE)
 
-# 2) Giờ (7h30p, 07:30, 18:00), ngày (19/11/2026, ngày 15/10, 05/2026, năm 2026) và 24/7
+# 2) Giờ (7h30p, 7h5, 07:30, 18:00), ngày/khoảng ngày giao hàng, tháng/năm và 24/7
 DATE_TIME_RE = re.compile(
-    rf"\b([01]?[0-9]|2[0-3])\s*(?:[Hh]|:)\s*([0-5][0-9])(?:[Pp]\b|\b)"
-    rf"|\b(?:ngày\s+)?({_D})\s*[/.-]\s*({_M})\s*[/.-]\s*({_Y}){_END}"
-    rf"|\bngày\s+({_D})\s*/\s*({_M}){_END}"
-    rf"|\b(?:tháng\s+({_M})\s*[/.-]\s*|({_M})\s*/\s*|năm\s+)({_Y}){_END}"
-    rf"|\b(24\s*/\s*7)\b",
+    rf"\b(?P<h>[01]?[0-9]|2[0-3])(?:\s*[Hh]\s*(?P<m1>[0-5]?[0-9])(?:[Pp]\b|\b)|\s*:\s*(?P<m2>[0-5][0-9])\b)"
+    rf"|\b(?:ngày\s+)?(?P<d>{_D})\s*[/.-]\s*(?P<mon>{_M})\s*[/.-]\s*(?P<y>{_Y}){_END}"
+    rf"|\b(?P<p1>ngày|từ|đến|giao|vào|hôm|dự kiến)\s+(?P<rd1>{_D})\s*[-–]\s*(?P<rd2>{_D})\s*/\s*(?P<rm>{_M}){_NO_UNIT}{_END}"
+    rf"|\b(?:(?P<p2>ngày)\s+(?P<d1>{_D})\s*[/-]\s*(?P<m1d>{_M})|(?P<p3>từ|đến|giao|vào|hôm|dự kiến)\s+(?P<d2>{_D})\s*/\s*(?P<m2d>{_M}))"
+    rf"(?:\s*[-–]\s*(?:ngày\s+)?(?P<d3>{_D})\s*/\s*(?P<m3d>{_M}))?{_NO_UNIT}{_END}"
+    rf"|\b(?:tháng\s+(?P<my1>{_M})\s*[/.-]\s*|(?P<my2>{_M})\s*/\s*|năm\s+)(?P<my_y>{_Y}){_END}"
+    rf"|\b(?P<h24>24\s*/\s*7)\b",
     re.IGNORECASE,
 )
 
 # 3) Tổng đài & SĐT VNPost: 1900-545481, 1900 54 54 81, (+84) 24..., 024 3768 9363, 0912.345.678
 PHONE_RE = re.compile(
-    rf"(?:\(?\+[0-9]+\)?|\(0[0-9]+\)|\b0[0-9]+|\b1[89]00)(?:[\s.-][0-9]+){{1,3}}\b"
-    rf"(?!\s*(?:{_UNIT_PAT}){_END})",
+    rf"(?<![0-9.,+])(?:\(?\+[0-9]+\)?|\(0[0-9]+\)|\b0[0-9]+|\b1[89]00)"
+    rf"(?:[\s.-][0-9]+){{1,4}}(?![.,]?[0-9])(?!\s*(?:{_UNIT_PAT}){_END})",
     re.IGNORECASE,
 )
 
 # 4) Kích thước (30x20x10cm -> nhân), khoảng (- -> đến) và nấc cước/phân số (50.000 đồng/kg, 2/3 -> trên)
 OP_RE = re.compile(
-    rf"(?<=[0-9])\s*([x×])\s*(?=[0-9]+(?:[.,][0-9]+)?(?:\s*[x×]\s*[0-9]+(?:[.,][0-9]+)?)*(?:\s*(?:cm|mm|m))?{_END})"
+    rf"(?<=[0-9])\s*([x×])\s*(?=[0-9]+(?:[.,][0-9]+)?(?:\s*[x×]\s*[0-9]+(?:[.,][0-9]+)?)*(?:\s*(?:cm|mm|m)[23²³]?)?{_END})"
     rf"|([0-9](?:\s*(?:{_UNIT_PAT}|giờ|phút))?)\s*[-–]\s*(?=[0-9]|ngày\b|thứ\b|chủ nhật\b)"
     rf"|([0-9]\s*(?:{_UNIT_PAT}))\s*/\s*(?:({_UNIT_PAT}){_END}|(?=\w))"
     rf"|(?<=[0-9])\s*/\s*(?=[0-9])",
@@ -109,43 +159,81 @@ OP_RE = re.compile(
 
 # 5) Token số + đơn vị đo, tiền cách khoảng (100 000 đồng), số >= 5 chữ số và mã vận đơn / tên dịch vụ gắn số
 TOKEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.,])(\+)?(?:"
+    rf"(?<![A-Za-zĐđ0-9.,])(\+)?(?:"
     rf"(?P<num>[0-9]{{1,3}}(?:\s[0-9]{{3}})+(?=\s*(?:{_UNIT_PAT}){_END})|[0-9]+(?:[.,][0-9]+)*)"
     rf"(?:\s*(?P<unit>{_UNIT_PAT}))?"
-    rf"|(?P<code>(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]+)"
-    rf"){_END}",
+    rf"|(?P<code>(?=[A-Za-zĐđ0-9]*[A-Za-zĐđ])(?=[A-Za-zĐđ0-9]*[0-9])[A-Za-zĐđ0-9]+)"
+    r")(?=$|[\s.,;:!?/)\]}'\"”’…–-])",
     re.IGNORECASE,
 )
-_INLINE_NUM_RE = re.compile(r"[0-9]+")
+_NUM_GRP_RE = re.compile(r"[0-9]+")
+_TRACKING_RE = re.compile(r"^([A-Z]{2,3})([0-9]{9})([A-Z]{2})$")
+_HUNDRED_ZERO_RE = re.compile(r"\b(nghìn|triệu|tỷ) lẻ (?=mười\b|\S+ mươi\b)")
 
 
 # --- Các hàm nhánh hỗ trợ ---
+def _num_vi(n: int) -> str:
+    """Đọc số nguyên tiếng Việt chuẩn (sửa 'hai nghìn lẻ hai mươi sáu' thành 'hai nghìn không trăm hai mươi sáu')."""
+    return _HUNDRED_ZERO_RE.sub(r"\1 không trăm ", num2words(n, lang="vi"))
+
+
 def _read_digits(tok: str) -> str:
-    """Đọc từng chữ số từ trái sang phải (vd: 2026 -> 'hai không hai sáu')."""
+    """Đọc từng chữ số từ trái sang phải (vd: 12345 -> 'một hai ba bốn năm')."""
     return " ".join(DIGITS_VI.get(c, c) for c in tok)
 
 
+def _read_long_digits(tok: str) -> str:
+    """Đọc dãy số: < 8 số đọc liền; >= 8 số (SĐT, tổng đài 1900, CCCD) ngắt nhịp bằng dấu phẩy."""
+    n = len(tok)
+    if n < 8:
+        return _read_digits(tok)
+    if n == 10 and tok.startswith(("1800", "1900")):
+        groups: tuple[str, ...] = (tok[:4], tok[4:6], tok[6:8], tok[8:])
+    elif n in (8, 10, 11):
+        groups = (tok[:4], tok[4:]) if n == 8 else (tok[:4], tok[4:7], tok[7:])
+    else:
+        groups = tuple(tok[i : i + 3] for i in range(0, n, 3))
+    return ", ".join(_read_digits(g) for g in groups)
+
+
+def _format_dm_range(m: re.Match[str], prep: str) -> str:
+    """Định dạng ngày/tháng có từ dẫn ('ngày 12-5', 'giao 12/5', 'từ 1/5 - 3/5')."""
+    d = int(m.group("d1") or m.group("d2"))
+    mon = int(m.group("m1d") or m.group("m2d"))
+    pre = "" if prep.lower() == "ngày" else f"{prep} "
+    base = f"{pre}ngày {d} tháng {mon}"
+    if d3 := m.group("d3"):
+        return f"{base} đến ngày {int(d3)} tháng {int(m.group('m3d'))}"
+    return base
+
+
 def _format_date_time(m: re.Match[str]) -> str:
-    """Chuẩn hóa giờ (7h30p, 07:30), ngày (DD/MM/YYYY, ngày DD/MM, MM/YYYY, năm YYYY) và 24/7."""
-    h, mins, d, mon, y, dm_d, dm_m, my1, my2, my_y, h24 = m.groups()
-    if h24:
+    """Chuẩn hóa giờ (7h30p, 7h5, 07:30), ngày/khoảng ngày, tháng/năm và 24/7."""
+    if m.group("h24"):
         return "hai tư trên bảy"
-    if h is not None:
-        m_int = int(mins)
-        return f"{int(h)} giờ" if m_int == 0 else (f"{int(h)} giờ không {m_int}" if m_int < 10 else f"{int(h)} giờ {m_int}")
-    if d:
-        return f"ngày {int(d)} tháng {int(mon)} năm {_read_digits(y)}"
-    if dm_d:
-        return f"ngày {int(dm_d)} tháng {int(dm_m)}"
-    my_m = my1 or my2
-    return (f"tháng {int(my_m)} " if my_m else "") + f"năm {_read_digits(my_y)}"
+    if (h := m.group("h")) is not None:
+        m_int = int(m.group("m1") or m.group("m2"))
+        return f"{int(h)} giờ" if m_int == 0 else f"{int(h)} giờ {'không ' if m_int < 10 else ''}{m_int}"
+    if d := m.group("d"):
+        return f"ngày {int(d)} tháng {int(m.group('mon'))} năm {_num_vi(int(m.group('y')))}"
+    if p1 := m.group("p1"):
+        pre = "" if p1.lower() == "ngày" else f"{p1} "
+        return f"{pre}ngày {int(m.group('rd1'))} đến ngày {int(m.group('rd2'))} tháng {int(m.group('rm'))}"
+    if prep := (m.group("p2") or m.group("p3")):
+        return _format_dm_range(m, prep)
+    my_m = m.group("my1") or m.group("my2")
+    return (f"tháng {int(my_m)} " if my_m else "") + f"năm {_num_vi(int(m.group('my_y')))}"
 
 
 def _format_phone(m: re.Match[str]) -> str:
-    """Đọc từng chữ số cho SĐT, mã vùng quốc tế và tổng đài 1800/1900."""
+    """Đọc từng chữ số (ngắt nhịp theo cụm cho >= 8 số) với SĐT, mã vùng quốc tế và tổng đài 1800/1900."""
     raw = m.group(0)
-    digits = "".join(c for c in raw if c.isdigit())
-    return raw if len(digits) < 5 else ("cộng " if "+" in raw else "") + _read_digits(digits)
+    groups = _NUM_GRP_RE.findall(raw)
+    total = sum(len(g) for g in groups)
+    if total < 5:
+        return raw
+    sep = ", " if total >= 8 else " "
+    return ("cộng " if "+" in raw else "") + sep.join(_read_digits(g) for g in groups)
 
 
 def _format_op(m: re.Match[str]) -> str:
@@ -160,7 +248,7 @@ def _format_op(m: re.Match[str]) -> str:
 
 
 def _is_thousands(tok: str, unit: str) -> bool:
-    """Kiểm tra số phân tách hàng nghìn (vd: 25.000, 1.000.000, 25,000 đồng)."""
+    """Kiểm tra số phân tách hàng nghìn (vd: 25.000, 1.000.000, 15,000, 25,000 đồng)."""
     if "." in tok and "," in tok:
         return False
     sep = "." if "." in tok else ","
@@ -169,7 +257,12 @@ def _is_thousands(tok: str, unit: str) -> bool:
         not parts[0].startswith("0")
         and len(parts[0]) <= 3
         and all(len(p) == 3 for p in parts[1:])
-        and (sep == "." or len(parts) >= 3 or unit in (" đồng", " nghìn", " triệu", " đô la mỹ"))
+        and (
+            sep == "."
+            or len(parts) >= 3
+            or parts[-1] == "000"
+            or unit in (" đồng", " nghìn", " triệu", " tỷ", " đô la mỹ")
+        )
     )
 
 
@@ -177,26 +270,39 @@ def _read_dec(left: str, right: str) -> str:
     """Đọc số thập phân (giữ các số 0 ngay sau dấu phẩy, vd: 2.05 -> 'hai phẩy không năm')."""
     dec_val = right.lstrip("0")
     zeros = "không " * (len(right) - len(dec_val))
-    return f"{num2words(int(left), lang='vi')} phẩy {zeros + num2words(int(dec_val), lang='vi') if dec_val else zeros.strip()}"
+    return f"{_num_vi(int(left))} phẩy {zeros + _num_vi(int(dec_val)) if dec_val else zeros.strip()}"
+
+
+def _read_code(code: str) -> str:
+    """Đọc mã vận đơn VNPost chuẩn S10 (ngắt nhịp 5 cụm), mã in hoa hoặc tên dịch vụ gắn số."""
+    upper = code.upper()
+    if tm := _TRACKING_RE.match(upper):
+        p1, num9, p2 = tm.groups()
+        groups = (p1, num9[:3], num9[3:6], num9[6:], p2)
+        return ", ".join(" ".join(_ALNUM_VI[c] for c in g) for g in groups)
+    if code.isupper() or sum(c.isdigit() for c in code) >= 5:
+        return " ".join(_ALNUM_VI[c] for c in upper if c in _ALNUM_VI)
+    return " ".join(_NUM_GRP_RE.sub(lambda d: f" {_num_vi(int(d.group(0)))} ", code).split())
 
 
 def _read_token(m: re.Match[str]) -> str:
-    """Đọc token số, đơn vị bưu chính, mã vận đơn hoặc tên dịch vụ gắn số."""
+    """Đọc token số, đơn vị bưu chính, thuật ngữ 5G/4K, mã vận đơn hoặc số thập phân."""
     if code := m.group("code"):
-        if code.isupper() or sum(c.isdigit() for c in code) >= 5:
-            return " ".join(_ALNUM_VI[c] for c in code.upper() if c in _ALNUM_VI)
-        return " ".join(_INLINE_NUM_RE.sub(lambda d: f" {num2words(int(d.group(0)), lang='vi')} ", code).split())
+        return _read_code(code)
     plus = "cộng " if m.group(1) else ""
-    num = m.group("num").replace(" ", "")
-    unit = f" {UNITS_VI[m.group('unit').lower()]}" if m.group("unit") else ""
+    num = "".join(m.group("num").split())
+    raw_unit = m.group("unit") or ""
+    if num.isdigit() and len(num) == 1 and raw_unit in ("G", "K") and " " not in m.group(0):
+        return f"{plus}{_num_vi(int(num))} {LETTERS_VI[raw_unit]}"
+    unit = f" {UNITS_VI[raw_unit.lower()]}" if raw_unit else ""
     if num.isdigit():
         if plus or (num.startswith("0") and len(num) > 1) or (len(num) > 4 and not unit):
-            return plus + _read_digits(num) + unit
-        return num2words(int(num), lang="vi") + unit
+            return plus + _read_long_digits(num) + unit
+        return plus + _num_vi(int(num)) + unit
     if _is_thousands(num, unit):
-        return num2words(int(num.replace(".", "").replace(",", "")), lang="vi") + unit
+        return plus + _num_vi(int(num.replace(".", "").replace(",", ""))) + unit
     if num.count(".") + num.count(",") == 1:
-        return _read_dec(*num.split("." if "." in num else ",")) + unit
+        return plus + _read_dec(*num.split("." if "." in num else ",")) + unit
     return m.group(0)
 
 

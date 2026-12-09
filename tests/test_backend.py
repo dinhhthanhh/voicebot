@@ -67,8 +67,9 @@ def test_clean_md():
     assert clean_md("Xem tại [VNPost](https://vnpost.vn) nhé") == "Xem tại VNPost nhé"
     assert clean_md("Định dạng `inline code` và ~~gạch ngang~~ xong") == "Định dạng inline code và gạch ngang xong"
     assert clean_md("Mục 1. Gửi hàng tại bưu cục") == "Mục 1. Gửi hàng tại bưu cục"
-    assert clean_md("Xem tại https://vnpost.vn.") == "Xem tại"
+    assert clean_md("Xem tại https://vnpost.vn/tra-cuu.") == "Xem tại vnpost.vn."
     assert clean_md("Tra cứu (https://vnpost.vn) ngay") == "Tra cứu ngay"
+    assert clean_md("| 0 - 500g | 15.000đ |") == "0 - 500g, 15.000đ"
 
 
 def test_tts_streamer_streaming():
@@ -80,7 +81,7 @@ def test_tts_streamer_streaming():
     sentences = streamer.feed(text) + streamer.flush()
     joined = " ".join(sentences)
     assert "Dạ chào bạn!" in joined
-    assert "Tôi là trợ lý ảo VNPost." in joined
+    assert "Tôi là trợ lý ảo vi en pốt." in joined
 
 
 def test_tts_streamer_capping():
@@ -92,28 +93,37 @@ def test_tts_streamer_capping():
 
 
 def test_normalize_tts():
-    # Tiền tệ và số điện thoại
-    res = normalize_tts("Cước phí là 25.000 đồng về SĐT 0912345678")
-    assert "hai mươi lăm nghìn đồng" in res
-    assert "không chín một hai ba bốn năm sáu bảy tám" in res
+    # Tiền tệ, dấu phẩy hàng nghìn và số điện thoại có nhịp nghỉ
+    res = normalize_tts("Cước phí từ 15,000 đến 25.000 đồng về SĐT 0912345678")
+    assert "từ mười lăm nghìn đến hai mươi lăm nghìn đồng" in res
+    assert "số điện thoại không chín một hai, ba bốn năm, sáu bảy tám" in res
 
     # Tiền hàng tỷ không bị regex số điện thoại cắt cụt / đọc thành thập phân
     bil_res = normalize_tts("Tổng tiền là 1.000.000.000 đồng")
     assert "một tỷ đồng" in bil_res
     assert "phẩy" not in bil_res
 
-    # Ngày tháng & năm đọc từng chữ số
+    # Ngày tháng & năm đọc tự nhiên chuẩn tiếng Việt
     date_res = normalize_tts("Hẹn giao ngày 19/11/2026 và năm 2026")
-    assert "ngày mười chín tháng mười một năm hai không hai sáu" in date_res
-    assert "năm hai không hai sáu" in date_res
+    assert "ngày mười chín tháng mười một năm hai nghìn không trăm hai mươi sáu" in date_res
+    assert "năm hai nghìn không trăm hai mươi sáu" in date_res
 
-    # Số có > 4 chữ số không đơn vị đọc từng chữ số
+    # Số 5-6 chữ số không đơn vị đọc từng chữ số, mã S10 ngắt nhịp theo cụm
     assert "một hai ba bốn năm" in normalize_tts("Mã bưu chính 12345")
     assert "một hai ba bốn năm sáu" in normalize_tts("Mã số 123456")
+    assert (
+        "e bê, một hai ba, bốn năm sáu, bảy tám chín, vê nờ"
+        in normalize_tts("Mã vận đơn EB123456789VN")
+    )
 
-    # Số thập phân và đơn vị đo
-    dec_res = normalize_tts("Trọng lượng 2.5kg và 24/7")
+    # Số thập phân, đơn vị diện tích/thể tích, giờ lẻ và từ viết tắt VNPost
+    dec_res = normalize_tts("Trọng lượng 2.5kg, rộng 20m2, thể tích 0,5m³, mở lúc 7h5 và hỗ trợ BHXH 24/7 tại TP. HCM")
     assert "hai phẩy năm ki lô gam" in dec_res
+    assert "hai mươi mét vuông" in dec_res
+    assert "không phẩy năm mét khối" in dec_res
+    assert "bảy giờ không năm" in dec_res
+    assert "bảo hiểm xã hội" in dec_res
+    assert "thành phố hồ chí minh" in dec_res
     assert "hai tư trên bảy" in dec_res
 
 
@@ -206,8 +216,8 @@ def test_phone_not_confused_with_date():
 
 
 def test_hotline_and_date_spacing():
-    res = normalize_tts("gọi tổng đài 1900545481")
-    assert "một chín không không năm bốn năm bốn tám một" in res
+    res = normalize_tts("gọi tổng đài 1900545481 hoặc 1900 54 54 81")
+    assert res.count("một chín không không, năm bốn, năm bốn, tám một") == 2
 
     date_res = normalize_tts("hẹn giao ngày 12 / 5")
     assert "ngày ngày" not in date_res
