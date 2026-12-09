@@ -25,6 +25,22 @@ DEFAULT_SYSTEM_PROMPT = (
     if _PROMPT_FILE.is_file()
     else "Bạn là trợ lý giọng nói tiếng Việt của Tổng công ty Bưu điện Việt Nam (VNPost). Trả lời tự nhiên, lịch sự và ngắn gọn."
 )
+DEFAULT_AGENT_VOICE_STYLE_PROMPT = (
+    "[CHỈ DẪN KÊNH THOẠI - VOICE CHANNEL]\n"
+    "Người dùng đang trò chuyện qua giọng nói (STT -> Agent -> TTS):\n"
+    "1. Nếu khách đọc rời chữ cái/chữ số của mã vận đơn, số điện thoại, CCCD hoặc mã bưu chính "
+    "(ví dụ 'e bê một hai ba...', 'không chín một hai...'), hãy ghép thành mã/số chuẩn trước khi gọi tool hoặc agent khác; "
+    "nếu khách đọc nhầm rồi sửa lại thì chỉ lấy thông tin sau cùng.\n"
+    "2. Trả lời đúng trọng tâm, ngắn gọn, tự nhiên như hội thoại trực tiếp; hạn chế bảng Markdown dài, "
+    "ký hiệu trang trí hoặc emoji vì câu trả lời sẽ được đọc thành tiếng qua TTS.\n"
+    "3. Thực hiện đầy đủ việc gọi tool (MCP/RAG) và chuyển tiếp remote agent theo đúng nghiệp vụ."
+)
+
+
+def _parse_csv_env(name: str) -> tuple[str, ...]:
+    """Tách biến môi trường dạng danh sách phân cách dấu phẩy thành tuple chuỗi gọn."""
+    raw = os.getenv(name, "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 @dataclass(frozen=True)
@@ -39,7 +55,33 @@ class Settings:
         default_factory=lambda: os.getenv("APP_RELOAD", "false").lower() in ("true", "1", "yes")
     )
 
-    # LLM Settings
+    # LLM & Agent Template Settings
+    llm_backend: str = field(
+        default_factory=lambda: os.getenv("LLM_BACKEND", "agent_template").strip().lower()
+    )
+    agent_chat_stream_url: str = field(
+        default_factory=lambda: os.getenv(
+            "AGENT_CHAT_STREAM_URL",
+            "http://127.0.0.1:11001/chat/stream",
+        )
+    )
+    agent_allowed_agents: tuple[str, ...] = field(
+        default_factory=lambda: _parse_csv_env("AGENT_ALLOWED_AGENTS")
+    )
+    agent_voice_style_prompt: str = field(
+        default_factory=lambda: os.getenv(
+            "AGENT_VOICE_STYLE_PROMPT", DEFAULT_AGENT_VOICE_STYLE_PROMPT
+        )
+    )
+    agent_filler_delay_seconds: float = field(
+        default_factory=lambda: float(os.getenv("AGENT_FILLER_DELAY_SECONDS", "1.2"))
+    )
+    agent_filler_phrase: str = field(
+        default_factory=lambda: os.getenv(
+            "AGENT_FILLER_PHRASE",
+            "Dạ, bạn chờ tôi một chút để tôi kiểm tra thông tin nhé.",
+        )
+    )
     llm_chat_completions_url: str = field(
         default_factory=lambda: os.getenv(
             "LLM_CHAT_COMPLETIONS_URL",
@@ -130,9 +172,14 @@ class Settings:
     def validate_config(self) -> list[str]:
         """Kiểm tra tính hợp lệ của cấu hình, trả về danh sách cảnh báo."""
         warnings: list[str] = []
+        llm_url_entry = (
+            ("AGENT_CHAT_STREAM_URL", self.agent_chat_stream_url)
+            if self.llm_backend == "agent_template"
+            else ("LLM_CHAT_COMPLETIONS_URL", self.llm_chat_completions_url)
+        )
         required_urls = [
             ("STT_WS_URL", self.stt_ws_url),
-            ("LLM_CHAT_COMPLETIONS_URL", self.llm_chat_completions_url),
+            llm_url_entry,
             ("TTS_BASE_URL", self.tts_base_url),
         ]
         for name, val in required_urls:
@@ -140,6 +187,14 @@ class Settings:
                 warnings.append(f"{name} chưa được thiết lập.")
 
         rules: list[tuple[bool, str]] = [
+            (
+                self.llm_backend not in ("agent_template", "openai"),
+                f"LLM_BACKEND ({self.llm_backend}) phải là 'agent_template' hoặc 'openai'.",
+            ),
+            (
+                self.agent_filler_delay_seconds < 0,
+                f"AGENT_FILLER_DELAY_SECONDS ({self.agent_filler_delay_seconds}) phải >= 0.",
+            ),
             (not (1 <= self.app_port <= 65535), f"APP_PORT ({self.app_port}) phải nằm trong khoảng [1, 65535]."),
             (self.stt_sample_rate <= 0, f"STT_SAMPLE_RATE ({self.stt_sample_rate}) phải lớn hơn 0."),
             (self.tts_sample_rate <= 0, f"TTS_SAMPLE_RATE ({self.tts_sample_rate}) phải lớn hơn 0."),

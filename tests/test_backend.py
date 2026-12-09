@@ -1278,8 +1278,10 @@ async def test_run_pipeline_unwraps_nested_exception_group():
     async def failing_producer(turn_id, queue, final_text):
         raise ExceptionGroup("nested", [services.LLMError("Upstream fail", code="LLM_502")])
 
-    orig_producer = session._produce_llm
+    orig_llm_prod = session._produce_llm
+    orig_agent_prod = session._produce_agent
     session._produce_llm = failing_producer  # type: ignore
+    session._produce_agent = failing_producer  # type: ignore
     try:
         await session._run_pipeline("turn_eg", "xin chào")
         assert session.state == VoiceState.ERROR
@@ -1288,7 +1290,8 @@ async def test_run_pipeline_unwraps_nested_exception_group():
         assert err_ev.get("code") == "LLM_502"
         assert "Upstream fail" in err_ev.get("message", "")
     finally:
-        session._produce_llm = orig_producer
+        session._produce_llm = orig_llm_prod
+        session._produce_agent = orig_agent_prod
 
 
 def test_text_processing_superscript_and_unbroken_split():
@@ -1667,3 +1670,189 @@ async def test_safe_send_handles_not_connected_and_oserror():
 
         await session._safe_send(broken_send)
         assert session.closed is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Tests cho Tích hợp Agent Template (`/chat/stream` SSE: MCP RAG + A2A Multi-Agent)
+# ---------------------------------------------------------------------------
+def test_parse_agent_sse_event_and_errors():
+    # Lọc bỏ `reasoning` để TTS không đọc nháp suy nghĩ của model
+    assert services._parse_agent_sse_event('{"type": "reasoning", "content": "suy nghĩ..."}') is None
+
+    tok = services._parse_agent_sse_event('{"type": "token", "content": "Chào bạn"}')
+    assert tok is not None and tok.type == "token" and tok.content == "Chào bạn"
+
+    ts = services._parse_agent_sse_event('{"type": "tool_start", "tools": ["search_kb", "call_agent"]}')
+    assert ts is not None and ts.type == "tool_start" and ts.tools == ["search_kb", "call_agent"]
+
+    tr = services._parse_agent_sse_event('{"type": "tool_result", "name": "search_kb", "result": "ok"}')
+    assert tr is not None and tr.type == "tool_result" and tr.tool_name == "search_kb"
+
+    done_json = (
+        '{"type": "done", "new_messages": ['
+        '{"role": "tool", "tool_call_id": "c1", "content": "data", "additional_data": [{"card": "ems"}]},'
+        '{"role": "assistant", "content": "Kết quả tra cứu.", "tool_calls": []}'
+        "]}"
+    )
+    done = services._parse_agent_sse_event(done_json)
+    assert done is not None and done.type == "done"
+    assert len(done.new_messages) == 2
+    assert done.additional_data == [{"card": "ems"}]
+
+    with pytest.raises(services.LLMError) as ctx_err:
+        services._parse_agent_sse_event('{"type": "error", "detail": "Context length exceeded"}')
+    assert ctx_err.value.code == "CONTEXT_LENGTH_EXCEEDED"
+
+
+@pytest.mark.anyio
+async def test_agent_stream_http_413_maps_to_context_length_exceeded():
+    class Mock413Resp:
+        status_code = 413
+
+        async def aread(self):
+            return b'{"detail": "too long"}'
+
+    class MockClient:
+        is_closed = False
+
+        @asynccontextmanager
+        async def stream(self, *_args, **_kwargs):
+            yield Mock413Resp()
+
+    orig_client_fn = services.get_http_client
+    services.get_http_client = lambda: MockClient()  # type: ignore
+    try:
+        with pytest.raises(services.LLMError) as exc_info:
+            async for _ in services.agent_stream([{"role": "user", "content": "alo"}], {}):
+                pass
+        assert exc_info.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    finally:
+        services.get_http_client = orig_client_fn
+
+
+@pytest.mark.anyio
+async def test_produce_agent_multi_agent_filler_and_history_boundary():
+    session = VoiceSession(session_id="sess_agent_01")
+    await session.handle_event(
+        {
+            "type": "session.init",
+            "user_id": "user_vnpost",
+            "conversation_id": "conv_shared_123",
+            "allowed_agents": ["Tra cứu bưu gửi"],
+        }
+    )
+    session.current_turn = TurnState(turn_id="turn_ag_1")
+    session.state = VoiceState.THINKING
+
+    emitted: list[dict[str, Any]] = []
+
+    async def mock_send(ev):
+        emitted.append(ev)
+
+    session.send_json_cb = mock_send
+    captured_meta: dict[str, Any] = {}
+
+    async def fake_agent_stream(messages, meta=None):
+        captured_meta.update(meta or {})
+        yield services.AgentStreamEvent(type="tool_start", tools=["call_agent"])
+        await asyncio.sleep(0.06)  # Vượt ngưỡng filler delay giả lập (0.02s) để kích hoạt câu đệm
+        yield services.AgentStreamEvent(type="tool_result", tool_name="call_agent")
+        yield services.AgentStreamEvent(type="token", content="Đơn EB123456789VN đang phát.")
+        yield services.AgentStreamEvent(
+            type="done",
+            new_messages=[
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "tc_1", "function": {"name": "call_agent", "arguments": "{}"}}],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "tc_1",
+                    "content": "Đang phát tại Cầu Giấy",
+                    "additional_data": [{"tracking": "EB123456789VN"}],
+                },
+                {"role": "assistant", "content": "Đơn EB123456789VN đang phát.", "tool_calls": []},
+            ],
+            additional_data=[{"tracking": "EB123456789VN"}],
+        )
+
+    orig_stream = services.agent_stream
+    orig_delay = settings.agent_filler_delay_seconds
+    services.agent_stream = fake_agent_stream  # type: ignore
+    object.__setattr__(settings, "agent_filler_delay_seconds", 0.02)
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
+
+    try:
+        await session._produce_agent("turn_ag_1", queue, "Tra cứu đơn giúp tôi")
+        queued_items: list[str | None] = []
+        while not queue.empty():
+            queued_items.append(queue.get_nowait())
+
+        # Meta gửi sang agent.template có đúng session_id dùng chung, user_id, channel và allowed_agents
+        assert captured_meta["session_id"] == "conv_shared_123"
+        assert captured_meta["user_id"] == "user_vnpost"
+        assert captured_meta["channel"] == "voice"
+        assert captured_meta["allowed_agents"] == ["Tra cứu bưu gửi"]
+
+        # Queue TTS nhận: [câu đệm chờ] -> [câu trả lời đã chuẩn hóa mã S10] -> [None]
+        assert queued_items[-1] is None
+        assert len(queued_items) == 3
+        assert "chờ tôi một chút" in (queued_items[0] or "")
+        assert "e bê, một hai ba, bốn năm sáu, bảy tám chín, vê nờ" in (queued_items[1] or "")
+
+        # Câu đệm KHÔNG bị lẫn vào text.done trên khung chat hay lịch sử LLM
+        text_done = next(e for e in emitted if e["type"] == "assistant.text.done")
+        assert text_done["text"] == "Đơn EB123456789VN đang phát."
+        assert any(e["type"] == "assistant.agent.status" and e["status"] == "tool_start" for e in emitted)
+        assert any(
+            e["type"] == "assistant.additional_data" and e["data"] == [{"tracking": "EB123456789VN"}]
+            for e in emitted
+        )
+
+        # History lưu đủ 4 message của lượt Multi-Agent nhưng đã loại bỏ `additional_data`
+        assert [m["role"] for m in session.history] == ["user", "assistant", "tool", "assistant"]
+        assert "additional_data" not in session.history[2]
+
+        # Kiểm tra cắt trượt theo ranh giới lượt `user` không bao giờ để mồ côi `role == "tool"`
+        orig_pairs = settings.voice_max_history_pairs
+        object.__setattr__(settings, "voice_max_history_pairs", 1)
+        try:
+            session.commit_agent_turn("Câu hỏi lượt 2", [{"role": "assistant", "content": "Trả lời 2"}], "Trả lời 2")
+            assert session.history[0] == {"role": "user", "content": "Câu hỏi lượt 2"}
+            assert len(session.history) == 2
+        finally:
+            object.__setattr__(settings, "voice_max_history_pairs", orig_pairs)
+
+        await session.handle_event({"type": "session.reset"})
+        assert session.history == []
+    finally:
+        services.agent_stream = orig_stream
+        object.__setattr__(settings, "agent_filler_delay_seconds", orig_delay)
+
+
+@pytest.mark.anyio
+async def test_produce_agent_recovers_non_stream_subagent_answer():
+    session = VoiceSession(session_id="sess_agent_nonstream")
+    session.current_turn = TurnState(turn_id="turn_ag_ns")
+    session.state = VoiceState.THINKING
+
+    async def fake_nonstream_agent(_messages, _meta=None):
+        # Sub-agent fallback sang non-stream với `is_final_answer=True`: không có event `token`, chỉ có `done`
+        yield services.AgentStreamEvent(
+            type="done",
+            new_messages=[{"role": "assistant", "content": "Bưu cục mở cửa lúc 7h30."}],
+        )
+
+    orig_stream = services.agent_stream
+    services.agent_stream = fake_nonstream_agent  # type: ignore
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
+    try:
+        await session._produce_agent("turn_ag_ns", queue, "Mấy giờ mở cửa?")
+        items = []
+        while not queue.empty():
+            items.append(queue.get_nowait())
+        assert items[-1] is None
+        assert any("bảy giờ ba mươi" in (s or "") for s in items)
+    finally:
+        services.agent_stream = orig_stream

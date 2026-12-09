@@ -46,6 +46,30 @@ def _cur_task() -> asyncio.Task[Any] | None:
     return None
 
 
+def _sanitize_agent_messages(new_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lọc sạch `new_messages` từ `agent.template` để lưu lịch sử (bỏ `additional_data` của UI)."""
+    cleaned: list[dict[str, Any]] = []
+    for m in new_messages:
+        role = m.get("role")
+        if role not in ("assistant", "tool"):
+            continue
+        item: dict[str, Any] = {"role": role, "content": str(m.get("content") or "")}
+        if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
+            item["tool_calls"] = m["tool_calls"]
+        elif role == "tool" and m.get("tool_call_id"):
+            item["tool_call_id"] = str(m["tool_call_id"])
+        cleaned.append(item)
+    return cleaned
+
+
+def _last_assistant_text(messages: list[dict[str, Any]]) -> str:
+    """Lấy nội dung phản hồi cuối của assistant trong `new_messages` (dự phòng khi sub-agent non-stream)."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and isinstance(c := m.get("content"), str) and c.strip():
+            return c.strip()
+    return ""
+
+
 # =============================================================================
 # 2. State Machine & Trạng thái lượt thoại (VoiceState & TurnState)
 # =============================================================================
@@ -127,7 +151,12 @@ class VoiceSession:
 
     session_id: str                                                              # ID định danh phiên kết nối
     state: VoiceState = VoiceState.IDLE                                          # Trạng thái hiện tại của State Machine
-    history: list[dict[str, str]] = field(default_factory=list)                  # Lịch sử hội thoại gửi kèm cho LLM
+    history: list[dict[str, Any]] = field(default_factory=list)                  # Lịch sử hội thoại gửi kèm cho LLM / Agent
+    user_id: str | None = None                                                   # Định danh người dùng (OTel / Langfuse)
+    allowed_agents: list[str] = field(                                           # Danh sách A2A sub-agent được phép gọi
+        default_factory=lambda: list(settings.agent_allowed_agents)
+    )
+    extra_meta: dict[str, Any] = field(default_factory=dict)                     # Metadata bổ sung gửi sang `agent.template`
     current_turn: TurnState | None = None                                        # Lượt thoại đang hoạt động
     active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)            # Tập các task chạy nền trong phiên
     closed: bool = False                                                         # Cờ báo kết nối WebSocket đã đóng
@@ -253,13 +282,69 @@ class VoiceSession:
         if len(self.history) > max_messages:
             self.history = self.history[-max_messages:]
 
-    def build_messages(self) -> list[dict[str, str]]:
-        """Tạo danh sách message chuẩn Chat Completions (kèm system prompt) để gửi LLM."""
-        messages: list[dict[str, str]] = []
+    def build_messages(self) -> list[dict[str, Any]]:
+        """Tạo danh sách message chuẩn Chat Completions (kèm system prompt) để gửi LLM trực tiếp."""
+        messages: list[dict[str, Any]] = []
         if settings.llm_system_prompt:
             messages.append({"role": "system", "content": settings.llm_system_prompt})
         messages.extend(self.history)
         return messages
+
+    def configure_session(self, event: dict[str, Any]) -> None:
+        """Cập nhật định danh phiên/người dùng và danh sách sub-agent cho `agent.template`."""
+        if isinstance(uid := event.get("user_id"), str) and uid.strip():
+            self.user_id = uid.strip()
+        if isinstance(cid := event.get("conversation_id"), str) and cid.strip():
+            self.extra_meta["session_id"] = cid.strip()
+        if isinstance(agents := event.get("allowed_agents"), list):
+            self.allowed_agents = [str(a).strip() for a in agents if str(a).strip()]
+        if isinstance(meta := event.get("meta"), dict):
+            self.extra_meta.update({k: v for k, v in meta.items() if not str(k).startswith("_")})
+
+    def commit_agent_turn(
+        self, user_text: str, new_messages: list[dict[str, Any]], fallback_text: str
+    ) -> None:
+        """Lưu trọn vẹn lượt thoại Multi-Agent (user + tool_calls + tool + assistant) theo ranh giới lượt."""
+        max_turns = max(0, settings.voice_max_history_pairs)
+        if max_turns == 0:
+            self.history.clear()
+            return
+        cleaned = _sanitize_agent_messages(new_messages)
+        if not cleaned and fallback_text:
+            cleaned = [{"role": "assistant", "content": fallback_text}]
+        if not cleaned:
+            return
+        self.history.append({"role": "user", "content": user_text})
+        self.history.extend(cleaned)
+        user_starts = [i for i, m in enumerate(self.history) if m.get("role") == "user"]
+        if len(user_starts) > max_turns:
+            self.history = self.history[user_starts[-max_turns] :]
+
+    def build_agent_messages(self, user_text: str) -> list[dict[str, Any]]:
+        """Dựng danh sách message gửi sang `/chat/stream` của `agent.template` (kèm chỉ dẫn kênh thoại)."""
+        messages: list[dict[str, Any]] = []
+        if settings.agent_voice_style_prompt:
+            messages.append({"role": "system", "content": settings.agent_voice_style_prompt})
+        messages.extend(self.history)
+        messages.append({"role": "user", "content": user_text})
+        return messages
+
+    def build_agent_meta(self, turn_id: str) -> dict[str, Any]:
+        """Dựng `meta` chuẩn của `agent.template` (OTel `session_id`/`user_id`, `allowed_agents`, `channel`)."""
+        meta: dict[str, Any] = {
+            "session_id": self.session_id,
+            "turn_id": turn_id,
+            "channel": "voice",
+            "temperature": settings.llm_temperature,
+            **self.extra_meta,
+        }
+        if self.user_id:
+            meta["user_id"] = self.user_id
+        if self.allowed_agents:
+            meta["allowed_agents"] = list(self.allowed_agents)
+        if settings.llm_reasoning_effort:
+            meta.setdefault("reasoning_effort", settings.llm_reasoning_effort)
+        return meta
 
     # -------------------------------------------------------------------------
     # C. Bảo vệ Turn & Xử lý lỗi
@@ -307,7 +392,24 @@ class VoiceSession:
     # -------------------------------------------------------------------------
     # D. Pipeline LLM -> TTS & Thực thi lượt thoại
     # -------------------------------------------------------------------------
-    # --- Các hàm nhánh hỗ trợ cho LLM & TTS ---
+    # --- Các hàm nhánh hỗ trợ cho LLM / Agent & TTS ---
+    async def _emit_text_delta(
+        self,
+        turn_id: str,
+        raw_delta: str,
+        chunks: list[str],
+        streamer: TTSStreamer,
+        queue: asyncio.Queue[str | None],
+    ) -> None:
+        """Đẩy mẩu văn bản mới lên UI (`assistant.text.delta`) và tách câu nạp vào hàng đợi TTS."""
+        delta = raw_delta if chunks else raw_delta.lstrip("\r\n ")
+        if not delta:
+            return
+        chunks.append(delta)
+        await self.emit_event("assistant.text.delta", turn_id=turn_id, text=delta)
+        for sentence in streamer.feed(delta):
+            await queue.put(sentence)
+
     async def _finalize_llm(
         self,
         turn_id: str,
@@ -326,21 +428,14 @@ class VoiceSession:
         await queue.put(None)
 
     async def _produce_llm(self, turn_id: str, queue: asyncio.Queue[str | None], user_text: str) -> None:
-        """Stream token từ LLM về client đồng thời tách câu đẩy sang hàng đợi TTS."""
+        """Stream token từ LLM trực tiếp về client đồng thời tách câu đẩy sang hàng đợi TTS."""
         streamer, chunks, flushed = TTSStreamer(), [], False
         try:
             messages = self.build_messages() + [{"role": "user", "content": user_text}]
             async for raw_delta in services.llm_stream(messages):
                 if not self.is_active_turn(turn_id, not_error=True):
                     break
-                # Cắt khoảng trắng/xuống dòng thừa ở token đầu tiên để UI hiển thị gọn
-                delta = raw_delta if chunks else raw_delta.lstrip("\r\n ")
-                if not delta:
-                    continue
-                chunks.append(delta)
-                await self.emit_event("assistant.text.delta", turn_id=turn_id, text=delta)
-                for sentence in streamer.feed(delta):
-                    await queue.put(sentence)
+                await self._emit_text_delta(turn_id, raw_delta, chunks, streamer, queue)
 
             if self.is_active_turn(turn_id, not_error=True):
                 await self._finalize_llm(turn_id, user_text, chunks, streamer, queue)
@@ -353,6 +448,124 @@ class VoiceSession:
             raise services.LLMError(f"Lỗi LLM stream: {exc}", code="LLM_STREAM_ERROR") from exc
         finally:
             # Nếu stream bị hủy ngang (fail-fast hoặc cancel), xả hết câu dở để TTS dừng ngay
+            if not flushed:
+                _drain_queue(queue)
+                with contextlib.suppress(Exception):
+                    queue.put_nowait(None)
+
+    async def _start_filler_timer(
+        self, turn_id: str, queue: asyncio.Queue[str | None], state_box: dict[str, Any]
+    ) -> None:
+        """Kích hoạt hẹn giờ đọc câu đệm (tối đa 1 lần/turn) khi Agent bắt đầu gọi Tool/RAG/Sub-Agent."""
+        if (
+            state_box.get("filler_spoken")
+            or state_box.get("token_started")
+            or "filler_task" in state_box
+            or settings.agent_filler_delay_seconds <= 0
+            or not settings.agent_filler_phrase.strip()
+        ):
+            return
+
+        async def _watchdog() -> None:
+            await asyncio.sleep(settings.agent_filler_delay_seconds)
+            if (
+                not state_box.get("token_started")
+                and not state_box.get("filler_spoken")
+                and self.is_active_turn(turn_id, not_error=True)
+            ):
+                state_box["filler_spoken"] = True
+                await queue.put(normalize_tts(settings.agent_filler_phrase))
+
+        state_box["filler_task"] = asyncio.create_task(_watchdog())
+
+    async def _handle_agent_event(
+        self,
+        turn_id: str,
+        ev: services.AgentStreamEvent,
+        chunks: list[str],
+        streamer: TTSStreamer,
+        queue: asyncio.Queue[str | None],
+        state_box: dict[str, Any],
+    ) -> None:
+        """Xử lý từng sự kiện SSE (`token`, `tool_start`, `tool_result`, `done`) từ `agent.template`."""
+        if ev.type == "token":
+            state_box["token_started"] = True
+            await self._cancel_filler(state_box)
+            delta = f"\n{ev.content.lstrip()}" if state_box.pop("need_sep", False) else ev.content
+            await self._emit_text_delta(turn_id, delta, chunks, streamer, queue)
+        elif ev.type == "tool_start":
+            await self._start_filler_timer(turn_id, queue, state_box)
+            await self.emit_event(
+                "assistant.agent.status", turn_id=turn_id, status="tool_start", tools=ev.tools
+            )
+        elif ev.type == "tool_result":
+            if chunks:
+                state_box["need_sep"] = True
+            await self.emit_event(
+                "assistant.agent.status", turn_id=turn_id, status="tool_result", tool=ev.tool_name
+            )
+        elif ev.type == "done":
+            state_box["done_event"] = ev
+
+    async def _finalize_agent(
+        self,
+        turn_id: str,
+        user_text: str,
+        chunks: list[str],
+        streamer: TTSStreamer,
+        queue: asyncio.Queue[str | None],
+        done_ev: services.AgentStreamEvent | None,
+    ) -> None:
+        """Chốt lượt `agent.template`: cứu văn bản non-stream (nếu có), phát `additional_data` và lưu lịch sử."""
+        new_msgs = done_ev.new_messages if done_ev else []
+        if not "".join(chunks).strip() and (fallback := _last_assistant_text(new_msgs)):
+            await self._emit_text_delta(turn_id, fallback, chunks, streamer, queue)
+        for sentence in streamer.feed():
+            await queue.put(sentence)
+        if done_ev and done_ev.additional_data:
+            await self.emit_event(
+                "assistant.additional_data", turn_id=turn_id, data=done_ev.additional_data
+            )
+        if full_text := "".join(chunks).strip():
+            await self.emit_event("assistant.text.done", turn_id=turn_id, text=full_text)
+            self.commit_agent_turn(user_text, new_msgs, full_text)
+        await queue.put(None)
+
+    @staticmethod
+    async def _cancel_filler(state_box: dict[str, Any]) -> None:
+        """Hủy an toàn task hẹn giờ đọc câu đệm chờ Agent/RAG."""
+        if filler := state_box.pop("filler_task", None):
+            filler.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await filler
+
+    async def _produce_agent(
+        self, turn_id: str, queue: asyncio.Queue[str | None], user_text: str
+    ) -> None:
+        """Stream từ `agent.template` (`/chat/stream`), phát câu đệm khi chạy Tool/RAG/Sub-Agent lâu."""
+        streamer, chunks, flushed = TTSStreamer(), [], False
+        state_box: dict[str, Any] = {"token_started": False, "filler_spoken": False}
+        try:
+            messages = self.build_agent_messages(user_text)
+            meta = self.build_agent_meta(turn_id)
+            async for ev in services.agent_stream(messages, meta):
+                if not self.is_active_turn(turn_id, not_error=True):
+                    break
+                await self._handle_agent_event(turn_id, ev, chunks, streamer, queue, state_box)
+
+            await self._cancel_filler(state_box)
+            if self.is_active_turn(turn_id, not_error=True):
+                await self._finalize_agent(
+                    turn_id, user_text, chunks, streamer, queue, state_box.get("done_event")
+                )
+                flushed = True
+        except services.LLMError:
+            raise
+        except Exception as exc:
+            logger.exception("Lỗi Agent stream không xác định turn [%s]: %s", turn_id, exc)
+            raise services.LLMError(f"Lỗi Agent stream: {exc}", code="AGENT_STREAM_ERROR") from exc
+        finally:
+            await self._cancel_filler(state_box)
             if not flushed:
                 _drain_queue(queue)
                 with contextlib.suppress(Exception):
@@ -415,11 +628,14 @@ class VoiceSession:
         await self._stream_tts(turn_id, queue)
 
     async def _run_pipeline(self, turn_id: str, final_text: str) -> None:
-        """Chạy song song Producer (LLM) và Consumer (TTS) qua TaskGroup fail-fast."""
+        """Chạy song song Producer (`agent.template` hoặc vLLM) và Consumer (TTS) qua TaskGroup fail-fast."""
         queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
+        producer = (
+            self._produce_agent if settings.llm_backend == "agent_template" else self._produce_llm
+        )
         try:
             async with asyncio.TaskGroup() as tg:
-                tg.create_task(self._produce_llm(turn_id, queue, final_text))
+                tg.create_task(producer(turn_id, queue, final_text))
                 tg.create_task(self._stream_tts(turn_id, queue))
         except* Exception as eg:
             # Mở lớp ExceptionGroup (kể cả lồng nhau) để lấy mã lỗi gốc (`ServiceError.code`)
@@ -724,10 +940,19 @@ class VoiceSession:
                 await self.emit_event("playback.stop", turn_id=old_turn_id)
                 await self.set_state(VoiceState.IDLE, force=True)
 
+    async def reset_session(self) -> None:
+        """Hủy lượt thoại hiện tại (nếu có) và xóa sạch lịch sử hội thoại trong phiên."""
+        await self.cancel_turn()
+        self.history.clear()
+
     async def handle_event(self, event: dict[str, Any]) -> None:
         """Điểm vào điều phối các sự kiện JSON điều khiển nhận từ WebSocket client."""
         event_type = event.get("type")
-        if event_type == "turn.start":
+        if event_type == "session.init":
+            self.configure_session(event)
+        elif event_type == "session.reset":
+            await self.reset_session()
+        elif event_type == "turn.start":
             await self.start_turn()
         elif event_type == "turn.finish":
             await self.finish_turn(event.get("turn_id"), require_turn_id=True)

@@ -52,6 +52,7 @@ async def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
         "smart_turn_ready": services.smart_turn_detector.is_ready,
+        "llm_backend": settings.llm_backend,
     }
 
 

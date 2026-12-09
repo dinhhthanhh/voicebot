@@ -18,6 +18,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -400,6 +401,110 @@ async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
         raise LLMError(f"Hết thời gian chờ phản hồi LLM sau {timeout}s.", code="LLM_TIMEOUT") from exc
     except httpx.RequestError as exc:
         raise LLMError(f"Lỗi kết nối tới LLM: {exc}", code="LLM_CONNECTION_ERROR") from exc
+
+
+# =============================================================================
+# 3b. Agent Template Adapter (`POST /chat/stream` SSE: MCP Tools + A2A Multi-Agent)
+# =============================================================================
+@dataclass(frozen=True, slots=True)
+class AgentStreamEvent:
+    """Sự kiện chuẩn hóa từ luồng SSE `/chat/stream` của `agent.template`."""
+
+    type: str  # "token" | "tool_start" | "tool_result" | "done"
+    content: str = ""
+    tools: list[str] = field(default_factory=list)
+    tool_name: str = ""
+    new_messages: list[dict[str, Any]] = field(default_factory=list)
+    additional_data: list[Any] = field(default_factory=list)
+
+
+def _extract_done_event(chunk: dict[str, Any]) -> AgentStreamEvent:
+    """Tách `new_messages` và gom `additional_data` từ gói `done` của `agent.template`."""
+    raw_msgs = chunk.get("new_messages")
+    msgs = [m for m in raw_msgs if isinstance(m, dict)] if isinstance(raw_msgs, list) else []
+    extra = [
+        item
+        for m in msgs
+        if isinstance(m.get("additional_data"), list)
+        for item in m["additional_data"]
+    ]
+    return AgentStreamEvent(type="done", new_messages=msgs, additional_data=extra)
+
+
+def _raise_agent_error(detail: str) -> None:
+    """Ánh xạ lỗi SSE từ `agent.template` sang `LLMError` có mã lỗi rõ ràng cho kênh thoại."""
+    low = detail.lower()
+    if "context length" in low or "quá dài" in low:
+        raise LLMError(
+            "Cuộc hội thoại đã quá dài, vui lòng bắt đầu cuộc hội thoại mới.",
+            code="CONTEXT_LENGTH_EXCEEDED",
+        )
+    raise LLMError(f"Agent trả về lỗi stream: {detail}", code="AGENT_STREAM_ERROR")
+
+
+def _parse_agent_sse_event(data_str: str) -> AgentStreamEvent | None:
+    """Giải mã một dòng JSON SSE từ `/chat/stream` của `agent.template` (lọc bỏ `reasoning`)."""
+    try:
+        chunk = json.loads(data_str)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(chunk, dict):
+        return None
+
+    etype = chunk.get("type")
+    if etype == "token":
+        content = chunk.get("content")
+        return AgentStreamEvent(type="token", content=content) if isinstance(content, str) and content else None
+    if etype == "tool_start":
+        raw_tools = chunk.get("tools")
+        tools = [str(t) for t in raw_tools if t] if isinstance(raw_tools, list) else []
+        return AgentStreamEvent(type="tool_start", tools=tools)
+    if etype == "tool_result":
+        return AgentStreamEvent(type="tool_result", tool_name=str(chunk.get("name") or ""))
+    if etype == "done":
+        return _extract_done_event(chunk)
+    if etype == "error":
+        _raise_agent_error(str(chunk.get("detail") or chunk.get("message") or "Lỗi không xác định"))
+    return None
+
+
+async def agent_stream(
+    messages: list[dict[str, Any]], meta: dict[str, Any] | None = None
+) -> AsyncIterator[AgentStreamEvent]:
+    """Gọi `POST /chat/stream` của `agent.template` và yield các `AgentStreamEvent` thời gian thực."""
+    if not settings.agent_chat_stream_url:
+        raise LLMError("AGENT_CHAT_STREAM_URL chưa cấu hình.", code="CONFIG_ERROR")
+    timeout = settings.llm_timeout_seconds
+    client = get_http_client()
+    payload = {"messages": messages, "meta": meta or {}}
+    try:
+        async with client.stream(
+            "POST",
+            settings.agent_chat_stream_url,
+            json=payload,
+            timeout=httpx.Timeout(timeout, connect=10.0),
+        ) as resp:
+            if resp.status_code == 413:
+                _raise_agent_error("Context length exceeded")
+            if resp.status_code != 200:
+                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                raise LLMError(
+                    f"Agent Server trả về {resp.status_code}: {err_body}",
+                    code=f"HTTP_{resp.status_code}",
+                )
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                if ev := _parse_agent_sse_event(data_str):
+                    yield ev
+    except httpx.TimeoutException as exc:
+        raise LLMError(f"Hết thời gian chờ phản hồi Agent sau {timeout}s.", code="LLM_TIMEOUT") from exc
+    except httpx.RequestError as exc:
+        raise LLMError(f"Lỗi kết nối tới Agent Server: {exc}", code="LLM_CONNECTION_ERROR") from exc
 
 
 # =============================================================================

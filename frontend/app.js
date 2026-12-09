@@ -24,6 +24,7 @@
         "LLM_TIMEOUT",
         "LLM_CONNECTION_ERROR",
         "LLM_STREAM_ERROR",
+        "AGENT_STREAM_ERROR",
         "TTS_TIMEOUT",
         "TTS_CONNECTION_ERROR",
         "TTS_EMPTY_AUDIO",
@@ -279,6 +280,12 @@ registerProcessor('mic-processor', MicProcessor);
                 break;
             case "assistant.text.done":
                 if (isMatchTurn && m.text) botBox.textContent = m.text.trim();
+                break;
+            case "assistant.agent.status":
+                if (isMatchTurn && !botBox.textContent && m.status === "tool_start") {
+                    const label = Array.isArray(m.tools) && m.tools.length ? m.tools.join(", ") : "nghiệp vụ";
+                    setPlaceholder(botBox, `Đang tra cứu (${label})...`);
+                }
                 break;
             case "assistant.audio.chunk":
                 if (isMatchTurn) {
