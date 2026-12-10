@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from backend import main, services
-from backend.config import settings
+from backend.config import Settings, get_settings, settings
 from backend.text_processing import (
     REMAINDER_NOTE,
     TTSStreamer,
@@ -44,8 +44,8 @@ def test_config_defaults():
     assert settings.smart_turn_threshold == 0.70
     assert settings.smart_turn_inference_timeout_seconds == 3.0
     assert settings.smart_turn_fallback_seconds == 5.0
-    warnings = settings.validate_config()
-    assert isinstance(warnings, list)
+    assert settings.tts_stream_url.endswith(settings.tts_stream_path)
+    assert get_settings() is settings
 
 
 # ---------------------------------------------------------------------------
@@ -405,30 +405,10 @@ def test_safe_send_closed_and_disconnect():
     assert session.closed is True
 
 
-def test_config_validation_ranges():
-    bad_cfg = settings.__class__(
-        app_port=0,
-        smart_turn_threshold=1.5,
-        smart_turn_inference_timeout_seconds=-1.0,
-        smart_turn_fallback_seconds=-1.0,
-        llm_timeout_seconds=0.0,
-        tts_timeout_seconds=0.0,
-        tts_split_limit=5,
-        tts_max_sentences=0,
-        tts_max_chars=5,
-        turn_max_audio_bytes=1000,
-    )
-    warnings = bad_cfg.validate_config()
-    assert any("APP_PORT" in w for w in warnings)
-    assert any("SMART_TURN_THRESHOLD" in w for w in warnings)
-    assert any("SMART_TURN_INFERENCE_TIMEOUT_SECONDS" in w for w in warnings)
-    assert any("SMART_TURN_FALLBACK_SECONDS" in w for w in warnings)
-    assert any("LLM_TIMEOUT_SECONDS" in w for w in warnings)
-    assert any("TTS_TIMEOUT_SECONDS" in w for w in warnings)
-    assert any("TTS_SPLIT_LIMIT" in w for w in warnings)
-    assert any("TTS_MAX_SENTENCES" in w for w in warnings)
-    assert any("TTS_MAX_CHARS" in w for w in warnings)
-    assert any("TURN_MAX_AUDIO_BYTES" in w for w in warnings)
+def test_config_override():
+    custom = Settings(_env_file=None, app_port=9000, stt_sample_rate=8000)
+    assert custom.app_port == 9000
+    assert custom.stt_sample_rate == 8000
 
 
 def test_parse_sse_delta_error_stream():
@@ -1109,16 +1089,6 @@ def test_process_turn_filler_tts_error_code():
     finally:
         services.tts_stream = original_tts
 
-
-def test_validate_config_new_rules():
-    assert settings.smart_turn_max_workers == 2
-    orig_finish = settings.stt_finish_timeout
-    try:
-        object.__setattr__(settings, "stt_finish_timeout", -1.0)
-        warnings = settings.validate_config()
-        assert any("STT_FINISH_TIMEOUT" in w for w in warnings)
-    finally:
-        object.__setattr__(settings, "stt_finish_timeout", orig_finish)
 
 
 @pytest.mark.anyio

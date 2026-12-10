@@ -476,7 +476,7 @@ async def tts_stream(text: str) -> AsyncIterator[bytes]:
     clean_text = text.strip()
     if not clean_text:
         return
-    url = f"{settings.tts_base_url.rstrip('/')}/{settings.tts_stream_path.lstrip('/')}"
+    url = settings.tts_stream_url
     timeout = settings.tts_timeout_seconds
     client = get_http_client()
     try:

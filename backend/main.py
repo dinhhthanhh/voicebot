@@ -30,8 +30,6 @@ logger = logging.getLogger("gateway")
 async def lifespan(_app: FastAPI):
     """Khởi tạo Smart Turn đồng bộ trước khi nhận request và dọn dẹp HTTP client khi tắt."""
     logger.info("Khởi động Voicebot Gateway tại %s:%s", settings.app_host, settings.app_port)
-    for w in settings.validate_config():
-        logger.warning("Cấu hình cảnh báo: %s", w)
     await asyncio.to_thread(services.smart_turn_detector.load_model)
     yield
     logger.info("Tắt Voicebot Gateway.")
