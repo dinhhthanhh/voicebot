@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.0
     llm_reasoning_effort: str = "low"
     llm_timeout_seconds: float = 90.0
-    llm_system_prompt: str = Field("", validate_default=True)  # rỗng -> đọc prompt.txt
+    llm_system_prompt: str = Field(default="", validate_default=True)  # rỗng -> đọc prompt.txt
 
     # --- STT ---
     stt_ws_url: str = "wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream"
