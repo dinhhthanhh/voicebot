@@ -38,9 +38,6 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Voicebot MVP Gateway",
-    version="1.0.0",
-    description="Hệ thống trợ lý giọng nói đàm thoại thời gian thực",
     lifespan=lifespan,
 )
 

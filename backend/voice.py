@@ -33,10 +33,8 @@ logger = logging.getLogger("voice")
 # 1. Helper chung (Queue & Current Task)
 # =============================================================================
 def _drain_queue(queue: asyncio.Queue[Any]) -> None:
-    """Xả sạch hàng đợi ngay lập tức khi hủy luồng hoặc phát sinh lỗi."""
     while not queue.empty():
-        with contextlib.suppress(asyncio.QueueEmpty):
-            queue.get_nowait()
+        queue.get_nowait()
 
 
 def _cur_task() -> asyncio.Task[Any] | None:
@@ -87,11 +85,6 @@ class TurnState:
         """Ghép các khối PCM đang đệm thành một chuỗi byte liên tục cho Smart Turn."""
         return b"".join(self.turn_audio_buffer)
 
-    def reset_audio(self) -> None:
-        """Xóa sạch bộ đệm âm thanh Smart Turn."""
-        self.turn_audio_buffer.clear()
-        self.turn_audio_bytes = 0
-
     def cancel_task(self, attr: str = "smart_turn_task") -> None:
         """Hủy an toàn task gắn với lượt thoại nếu không phải chính task đang chạy."""
         task = getattr(self, attr)
@@ -100,13 +93,16 @@ class TurnState:
         setattr(self, attr, None)
 
     def clear(self) -> None:
-        """Hủy toàn bộ task nền của turn, reset cờ VAD và xóa bộ đệm âm thanh."""
+        """Hủy task nền, reset trạng thái VAD và xóa bộ đệm âm thanh."""
         self.cancel_task("smart_turn_task")
         self.cancel_task("stt_forward_task")
         self.cancel_task("no_speech_task")
+
         self.has_speech = False
         self.is_vad_speaking = False
-        self.reset_audio()
+
+        self.turn_audio_buffer.clear()
+        self.turn_audio_bytes = 0
 
     async def close(self) -> None:
         """Dọn tài nguyên nội bộ của turn và đóng kết nối STT nếu còn giữ."""
@@ -147,22 +143,18 @@ class VoiceSession:
     # A. Giao tiếp WebSocket & State Machine
     # -------------------------------------------------------------------------
     async def _safe_send(self, send: Callable[[], Awaitable[None]]) -> None:
-        """Thực thi thao tác gửi WebSocket dưới `send_lock`, tự đánh dấu đóng nếu socket rớt."""
+        """Gửi WebSocket an toàn dưới send_lock."""
         try:
             async with self.send_lock:
                 if not self.closed:
                     await send()
+
         except (ConnectionError, WebSocketDisconnect, ConnectionClosed, OSError):
             self.closed = True
-        except RuntimeError as exc:
-            detail = str(exc).lower()
-            if any(k in detail for k in ("disconnect", "closed", "close message", "not connected")):
-                self.closed = True
-            else:
-                logger.warning("Lỗi gửi WebSocket (RuntimeError): %s", exc)
+
         except Exception as exc:
-            # Bắt thêm ngoại lệ phát sinh từ ASGI/Starlette khi gửi sau lúc close/disconnect
             detail = f"{type(exc).__name__}: {exc}".lower()
+
             if any(k in detail for k in ("disconnect", "closed", "close message", "not connected")):
                 self.closed = True
             else:
@@ -189,21 +181,19 @@ class VoiceSession:
             "sample_rate": settings.tts_sample_rate,
             "channels": 1,
         }
-        send_json, send_bin = self.send_json_cb, self.send_binary_cb
 
         # Gửi metadata và binary liên tiếp trong 1 lock để event khác không chèn ngang giữa cặp
         async def _send() -> None:
-            await send_json(meta)
-            await send_bin(audio_data)
+            await self.send_json_cb(meta)
+            await self.send_binary_cb(audio_data)
 
         await self._safe_send(_send)
 
     async def set_state(self, new_state: VoiceState, force: bool = False) -> None:
         """Chuyển trạng thái State Machine và phát sự kiện `voice.state` về client."""
-        if self.state == new_state and not force:
-            return
-        # Khóa cứng trạng thái ERROR, chỉ thoát khi bắt đầu phiên/lượt mới (`force=True`)
-        if self.state == VoiceState.ERROR and not force:
+        if not force and (
+            self.state == new_state or self.state == VoiceState.ERROR
+        ):
             return
         self.state = new_state
         if new_state == VoiceState.ERROR and self.current_turn:
@@ -226,8 +216,7 @@ class VoiceSession:
         tasks = [t for t in self.active_tasks if t is not current_task and not t.done()]
         for t in tasks:
             t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         # Xóa tại chỗ để giữ nguyên object `set` đã bind cho `add_done_callback(self.active_tasks.discard)`
         self.active_tasks.difference_update(t for t in list(self.active_tasks) if t.done())
 
@@ -619,11 +608,12 @@ class VoiceSession:
         if turn.last_speech_time <= 0:
             return False
         elapsed = now - turn.last_speech_time
-        if turn.is_vad_speaking:
-            # Bảo vệ chống kẹt khi server VAD phát `speech_started` nhưng mất gói `speech_ended`
-            max_stuck_vad = max(8.0, settings.smart_turn_fallback_seconds * 2)
-            return elapsed >= max_stuck_vad
-        return elapsed >= settings.smart_turn_fallback_seconds
+        timeout = (
+            max(8.0, settings.smart_turn_fallback_seconds * 2)
+            if turn.is_vad_speaking
+            else settings.smart_turn_fallback_seconds
+        )
+        return elapsed >= timeout
 
     # --- Hàm chính tiếp nhận audio từ mic ---
     async def handle_audio_frame(self, pcm_data: bytes) -> None:

@@ -267,10 +267,7 @@ class STTClient:
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Yield lần lượt các sự kiện `partial`, `vad`, `error` nhận từ Qwen3-ASR."""
-        while True:
-            event = await self.event_queue.get()
-            if event is None:
-                break
+        while (event := await self.event_queue.get()) is not None:
             yield event
             if event.get("type") == "error":
                 break
@@ -599,11 +596,11 @@ class SmartTurnDetector:
         if not self._attempted:
             await asyncio.to_thread(self.load_model)
         # Bỏ qua đoạn âm thanh quá ngắn (< 0.1s ở 16kHz = 3200 bytes)
-        if self.session is None or self.feature_extractor is None or len(audio_bytes) < 3200:
+        if not self.is_ready or len(audio_bytes) < 3200:
             return 0.0
         try:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, self._sync_predict, audio_bytes)
+            return await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._sync_predict, audio_bytes)
         except Exception as exc:
             logger.warning(
                 "Lỗi suy luận Smart Turn (audio_len=%d): %s",
