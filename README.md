@@ -15,7 +15,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 ### 2. Xử lý & Chuẩn hóa văn bản Tiếng Việt
 
 - **Phát hiện từ đệm & transcript rỗng (`is_filler` trong `text_processing.py`):**
-  - Tự động nhận diện khi người dùng chỉ ngập ngừng phát ra từ đệm (*"ừ"*, *"ừm"*, *"ờ"*, *"à"*...) hoặc STT không nhận diện được văn bản (chuỗi rỗng).
+  - Tự động nhận diện khi người dùng chỉ ngập ngừng phát ra từ đệm (*"ừm"*, *"ờm"*, *"à"*...) hoặc STT không nhận diện được văn bản (chuỗi rỗng), đồng thời không lọc các câu xác nhận ngắn như *"ừ"*, *"ờ"*, *"hả"*.
   - Phản hồi câu thoại ngắn nhắc nhở (*"Tôi đang lắng nghe..."* hoặc *"Tôi chưa nghe rõ, bạn vui lòng nói lại nhé."*) qua TTS và tự động kích hoạt lượt nghe tiếp theo mà không cần gọi LLM, giúp tiết kiệm tài nguyên và giữ luồng đàm thoại thông suốt.
 - **Bộ lọc làm sạch Markdown nội dòng (`clean_md` trong `text_processing.py`):**
   - Làm sạch các link Markdown (`[text](url)` → `text`) và loại bỏ URL (`https?://...`).
@@ -33,14 +33,17 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 - **Smart Turn v3.2 ONNX:** Khi VAD báo kết thúc giọng nói, hệ thống đưa đoạn âm thanh vào mô hình ONNX [pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3) để dự đoán xác suất người dùng đã dứt câu hay còn nói tiếp.
 - **Cơ chế Fallback thời gian im lặng:** Tự động hoàn tất lượt nói khi thời gian im lặng vượt ngưỡng cấu hình (`SMART_TURN_FALLBACK_SECONDS`, mặc định `5.0s`) hoặc khi mô hình Smart Turn xác nhận dứt lời (`SMART_TURN_THRESHOLD`, mặc định `0.70`).
 
-### 4. Giao diện Web Audio Hiện đại
+### 4. Giao diện Web Audio Hiện đại & Ngắt lời (Barge-in)
 
-- **Web Audio API & AudioWorklet:** Thu âm micro, resample 16 kHz PCM 16-bit gửi backend STT; phát stream PCM 16-bit 48 kHz từ Zero-TTS với cơ chế hàng đợi mượt mà.
-- **Chống dội âm (AEC Loopback):** Thiết lập loopback RTCPeerConnection để hỗ trợ Acoustic Echo Cancellation trên trình duyệt, giảm thiểu dội âm từ loa vào micro.
-- **Quản lý thu âm theo trạng thái & Ngắt lời thủ công:**
-  - Frontend tự động ngắt gửi dữ liệu micro khi bot đang trong trạng thái xử lý hoặc phát tiếng (`thinking` / `speaking`), tránh nhiễu âm.
-  - Người dùng có thể nhấn nút **Dừng nói** bất cứ lúc nào để dừng phát âm thanh ngay lập tức, hủy lượt hiện tại và giải phóng trạng thái hệ thống.
-  - Tự động kích hoạt nghe lượt tiếp theo sau khi bot đọc xong câu trả lời.
+- **Web Audio API & AudioWorklet (`frontend/audio.js` + `frontend/mic-processor.js`):** Thu âm micro qua chuỗi lọc (AEC trình duyệt + highpass 85 Hz + Butterworth lowpass bậc 4 tại 7.2 kHz), resample sang 16 kHz PCM16LE gửi backend STT; phát stream PCM 16-bit 48 kHz từ Zero-TTS với hàng đợi mượt mà.
+- **Chống dội âm đa tầng (AEC Loopback + TTS Reference):** Thiết lập loopback `RTCPeerConnection` để hỗ trợ Acoustic Echo Cancellation trình duyệt, đồng thời đưa tín hiệu tham chiếu TTS vào Input 1 của `MicProcessor` kết hợp cửa sổ bảo vệ AEC để chống kích hoạt nhầm do echo.
+- **Phát hiện Speech Onset & Pre-roll Ring Buffer (400 ms):**
+  - Microphone tiếp tục hoạt động ở chế độ giám sát `barge_in` trong cả trạng thái `thinking`, `speaking` và khoảng chờ giữa các lượt.
+  - Bộ phát hiện Speech Onset tại AudioWorklet sử dụng ngưỡng động theo nhiễu nền, tỉ lệ năng lượng dải thoại (300–3400 Hz), ZCR và xác nhận nhiều frame liên tiếp (120–200 ms), kết hợp ring buffer 400 ms (`6400` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
+- **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
+  - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ, gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms và luồng audio mới lên backend.
+  - Backend chỉ hủy các task LLM/TTS của phản hồi cũ (giữ nguyên WebSocket session), tạo `turn_id` mới, mở kết nối Qwen3-ASR mới theo nhu cầu và đệm FIFO audio trong lúc STT bắt tay để không mất âm đầu.
+  - Vẫn hỗ trợ nút **Dừng nói** (`session.cancel`) thủ công và tự động chuyển sang lượt nghe tiếp theo sau khi bot đọc xong.
 
 ---
 
@@ -50,7 +53,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 voice-bot/
 ├── backend/                    # Backend FastAPI & Voice Gateway
 │   ├── config.py               # Quản lý cấu hình tập trung & biến môi trường
-│   ├── main.py                 # FastAPI app, static mount & WebSocket endpoint
+│   ├── main.py                 # FastAPI app, /health & WebSocket endpoint /ws/voice
 │   ├── prompt.txt              # System prompt mặc định cho trợ lý VNPost
 │   ├── services.py             # Client kết nối STT (ASR), LLM, Zero-TTS, Smart Turn ONNX
 │   ├── text_processing.py      # Chuẩn hóa văn bản STT/TTS, TTSStreamer & regex
@@ -58,16 +61,16 @@ voice-bot/
 │   └── .env.example            # File mẫu cấu hình biến môi trường
 ├── frontend/                   # Giao diện Web demo
 │   ├── index.html              # HTML giao diện chat & voice controls
-│   ├── app.js                  # AudioWorklet, WebSocket client, Web Audio API
+│   ├── audio.js                # Web Audio API, WebRTC AEC loopback, bộ lọc & hàng đợi phát PCM
+│   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
+│   ├── mic-processor.js        # AudioWorklet 16 kHz, phát hiện Speech Onset & Pre-roll ring buffer (400 ms)
 │   └── style.css               # Giao diện trực quan hiện đại
 ├── models/                     # Thư mục chứa mô hình ONNX
 │   └── smart-turn-v3.2-cpu.onnx# Smart Turn v3.2 (tải từ Hugging Face pipecat-ai/smart-turn-v3)
 ├── docs/                       # Tài liệu chi tiết kiến trúc & giao thức
-│   ├── 01_architecture.md      # Cấu trúc hệ thống & nguyên tắc thiết kế
-│   ├── 02_voice_flow.md        # Luồng hội thoại, Smart Turn và ngắt lời
-│   ├── 03_api_protocol.md      # Hợp đồng WebSocket & API
-│   ├── 04_implementation.md    # Checklist triển khai & nghiệm thu
-│   └── 05_runtime_flow_report.md # Báo cáo luồng chạy chi tiết CMD -> Runtime & kiểm định docs
+│   ├── 01_architecture.md      # Cấu trúc hệ thống, trách nhiệm module & state machine
+│   ├── 02_voice_flow.md        # Luồng hội thoại, Smart Turn và Barge-in
+│   └── 03_api_protocol.md      # Hợp đồng WebSocket & API bên ngoài
 ├── tests/                      # Bộ kiểm thử tự động
 │   └── test_backend.py         # Unit tests kiểm thử toàn diện backend
 ├── requirements.txt            # Danh sách thư viện phụ thuộc (pip)
@@ -112,10 +115,12 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `TTS_MAX_CHARS`              | `600`                                                        | Số ký tự thoại tối đa trước khi thực hiện capping             |
 | `VOICE_MAX_HISTORY_PAIRS`    | `8`                                                          | Số cặp hội thoại user/assistant tối đa lưu trong RAM          |
 | `TURN_MAX_AUDIO_BYTES`       | `256000`                                                     | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn        |
-| `SMART_TURN_MODEL_PATH`      | `models/smart-turn-v3.2-cpu.onnx`                            | Đường dẫn file mô hình Smart Turn v3.2 ONNX                   |
+| `TURN_NO_SPEECH_TIMEOUT_SECONDS` | `12.0`                                                   | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE` |
+| `SMART_TURN_MODEL_PATH`      | `models/smart-turn-v3.2-cpu.onnx`                            | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án) |
 | `SMART_TURN_THRESHOLD`       | `0.70`                                                       | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)|
 | `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                              | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận   |
 | `SMART_TURN_FALLBACK_SECONDS`| `5.0`                                                        | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt|
+| `NO_SMART_TURN_SILENCE_SECONDS` | `1.5`                                                     | Thời gian im lặng (giây) chốt lượt khi không có model Smart Turn |
 | `SMART_TURN_MAX_WORKERS`     | `2`                                                          | Số worker threads trong ThreadPool cho Smart Turn             |
 
 ---
@@ -183,7 +188,7 @@ huggingface-cli download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx --loc
 
 > [!NOTE]
 > - **Phiên bản GPU:** Nếu muốn chạy inference trên GPU với `smart-turn-v3.2-gpu.onnx` (~32.4 MB), tải file tương ứng và khai báo trong file `.env`: `SMART_TURN_MODEL_PATH=models/smart-turn-v3.2-gpu.onnx`.
-> - **Cơ chế Fallback:** Nếu file mô hình không tồn tại trong thư mục `models/`, hệ thống sẽ cảnh báo trong log và tự động fallback hoàn toàn sang cơ chế đếm ngược im lặng (`is_silence_timeout()` theo `SMART_TURN_FALLBACK_SECONDS`, tính từ mốc tiếng nói/partial gần nhất), đảm bảo bot vẫn tự ngắt lượt bình thường.
+> - **Cơ chế Fallback:** Nếu file mô hình không tồn tại trong thư mục `models/`, hệ thống sẽ cảnh báo trong log và tự động fallback sang cơ chế đếm ngược im lặng ngắn hơn (`NO_SMART_TURN_SILENCE_SECONDS`, mặc định `1.5s`, thay cho `SMART_TURN_FALLBACK_SECONDS = 5.0s`), đảm bảo bot vẫn tự ngắt lượt nhanh chóng.
 
 ### 3. Kiểm tra bộ kiểm thử (Unit tests & Linting)
 
@@ -219,4 +224,10 @@ Hoặc chạy trực tiếp qua module main:
 python -m backend.main
 ```
 
-Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:8000](http://127.0.0.1:8000)**
+Khởi chạy Frontend tĩnh riêng (ví dụ cổng `3000`):
+
+```powershell
+python -m http.server 3000 --directory frontend
+```
+
+Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice`, hoặc truyền `?ws=ws://<host>:<port>/ws/voice` / cấu hình `window.VOICEBOT_WS_URL`).

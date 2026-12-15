@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
@@ -37,7 +37,7 @@ _STT_FRIENDLY_MESSAGES = {
     "OVERLOADED": "Dịch vụ nhận dạng giọng nói đang quá tải, vui lòng thử lại sau ít giây.",
     "QUEUE_TIMEOUT": "Dịch vụ nhận dạng giọng nói đang quá tải, vui lòng thử lại sau ít giây.",
     "AUDIO_TOO_LONG": "Câu nói quá dài (tối đa 600 giây).",
-    "BAD_SAMPLE_RATE": "Lỗi định dạng âm thanh (sai sample rate).",
+    "INVALID_AUDIO_FORMAT": "Lỗi định dạng âm thanh (sai sample rate, kênh hoặc frame byte lẻ).",
 }
 
 
@@ -100,22 +100,6 @@ class STTClient:
                 code=str(self.error_payload.get("error_code") or self.error_payload.get("code") or default_code),
                 raw_payload=self.error_payload,
             )
-
-    async def _send_config(self) -> None:
-        """Gửi gói tin cấu hình khởi tạo phiên STT tới server Qwen3-ASR."""
-        if not self.websocket:
-            return
-        payload = {
-            "type": "start",
-            "request_id": self.request_id,
-            "model": settings.stt_model,
-            "language": settings.stt_language,
-            "sample_rate": settings.stt_sample_rate,
-            "encoding": "pcm_s16le",
-            "channels": 1,
-            "vad": settings.stt_vad,
-        }
-        await self.websocket.send(json.dumps(payload))
 
     async def _handle_message(self, message: dict[str, Any]) -> bool:
         """Phân loại một gói tin JSON từ STT; trả về `True` nếu đã tới gói kết thúc (`final`/`error`)."""
@@ -222,7 +206,20 @@ class STTClient:
                     close_timeout=2.0,
                 )
                 client.recv_task = asyncio.create_task(client._recv_loop())
-                await client._send_config()
+                await client.websocket.send(
+                    json.dumps(
+                        {
+                            "type": "start",
+                            "request_id": client.request_id,
+                            "model": settings.stt_model,
+                            "language": settings.stt_language,
+                            "sample_rate": settings.stt_sample_rate,
+                            "encoding": "pcm_s16le",
+                            "channels": 1,
+                            "vad": settings.stt_vad,
+                        }
+                    )
+                )
                 await asyncio.wait_for(client.is_ready.wait(), timeout=settings.stt_connect_timeout)
                 client._raise_if_error("STT_START_FAILED", "Lỗi khởi tạo STT")
                 return client
@@ -403,44 +400,45 @@ async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
 # 4. TTS Adapter (ZeroTTS HTTP Stream)
 # =============================================================================
 # --- Các hàm nhánh xử lý WAV / PCM ---
-def _wav_data_offset(header_buf: bytearray) -> int | None:
-    """Duyệt cấu trúc RIFF/WAVE để tìm vị trí bắt đầu payload PCM (hoặc `None` nếu chưa đủ header)."""
+def _parse_wav_header(header_buf: bytearray) -> tuple[int | None, int | None]:
+    """Duyệt cấu trúc RIFF/WAVE để lấy `(data_offset, sample_rate)` (trả `None` nếu chưa đủ header)."""
     buf_len = len(header_buf)
     if buf_len < 4:
-        return None
+        return None, None
     if not header_buf.startswith(b"RIFF"):
-        return 0  # Stream PCM thô không có WAV header
+        return 0, None  # Stream PCM thô không có WAV header
     if buf_len < 12:
-        return None
+        return None, None
     if header_buf[8:12] != b"WAVE":
         logger.warning("Stream bắt đầu bằng RIFF nhưng thiếu marker WAVE; giữ nguyên stream.")
-        return 0
+        return 0, None
 
-    offset = 12
+    offset, sample_rate = 12, None
     while offset + 8 <= buf_len:
         chunk_id = bytes(header_buf[offset : offset + 4])
         chunk_size = int.from_bytes(header_buf[offset + 4 : offset + 8], "little")
         if chunk_id == b"data":
-            return offset + 8
+            return offset + 8, sample_rate
+        if chunk_id == b"fmt " and chunk_size >= 16 and offset + 16 <= buf_len:
+            sample_rate = int.from_bytes(header_buf[offset + 12 : offset + 16], "little") or None
         # Theo chuẩn RIFF, mọi chunk kích thước lẻ đều được đệm 1 byte 0 ở cuối để căn chẵn 2 byte
         next_offset = offset + 8 + chunk_size + (chunk_size % 2)
-        if next_offset <= offset:
-            return 0
         if next_offset > buf_len:
-            return None
+            return None, sample_rate
         offset = next_offset
-    return 0 if buf_len > 65536 else None
+    return (0, sample_rate) if buf_len > 65536 else (None, sample_rate)
 
 
 def _process_tts_chunk(
     raw_chunk: bytes, header_parsed: bool, header_buf: bytearray, leftover: bytes
-) -> tuple[bytes, bool, bytes]:
-    """Loại bỏ WAV header ở chunk đầu tiên và căn chẵn bội số 2 byte cho PCM 16-bit."""
+) -> tuple[bytes, bool, bytes, int | None]:
+    """Loại bỏ WAV header (đọc kèm sample rate từ `fmt `) và căn chẵn bội số 2 byte cho PCM 16-bit."""
+    detected_sr: int | None = None
     if not header_parsed:
         header_buf.extend(raw_chunk)
-        data_offset = _wav_data_offset(header_buf)
+        data_offset, detected_sr = _parse_wav_header(header_buf)
         if data_offset is None:
-            return b"", False, leftover
+            return b"", False, leftover, None
         raw_chunk = bytes(header_buf[data_offset:])
         header_buf.clear()
         header_parsed = True
@@ -449,8 +447,8 @@ def _process_tts_chunk(
         raw_chunk = leftover + raw_chunk
     # Giữ lại 1 byte lẻ cuối cùng để ghép với chunk kế tiếp, tránh lệch ranh giới sample 16-bit
     if len(raw_chunk) % 2 != 0:
-        return raw_chunk[:-1], header_parsed, raw_chunk[-1:]
-    return raw_chunk, header_parsed, b""
+        return raw_chunk[:-1], header_parsed, raw_chunk[-1:], detected_sr
+    return raw_chunk, header_parsed, b"", detected_sr
 
 
 def _validate_tts_stream_result(
@@ -465,53 +463,76 @@ def _validate_tts_stream_result(
         raise TTSError("TTS không trả về dữ liệu âm thanh.", code="TTS_EMPTY_AUDIO")
 
 
+class _TTSAudioStream:
+    """Async iterator bọc stream ZeroTTS để truyền kèm `sample_rate` thực tế đọc từ WAV header."""
+
+    def __init__(self, text: str) -> None:
+        self.sample_rate: int = settings.tts_sample_rate
+        self._gen: AsyncGenerator[bytes, None] = self._iter_pcm(text)
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self
+
+    async def __anext__(self) -> bytes:
+        return await self._gen.__anext__()
+
+    async def aclose(self) -> None:
+        await self._gen.aclose()
+
+    async def _iter_pcm(self, text: str) -> AsyncGenerator[bytes, None]:
+        if not settings.tts_base_url:
+            raise TTSError("TTS_BASE_URL chưa cấu hình.", code="CONFIG_ERROR")
+        clean_text = text.strip()
+        if not clean_text:
+            return
+        url = settings.tts_stream_url
+        timeout = settings.tts_timeout_seconds
+        client = get_http_client()
+        try:
+            async with client.stream(
+                "POST",
+                url,
+                json={"text": clean_text, "voice": settings.tts_voice},
+                timeout=httpx.Timeout(timeout, connect=10.0),
+            ) as resp:
+                if resp.status_code != 200:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    raise TTSError(f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}", code=f"HTTP_{resp.status_code}")
+
+                header_parsed, header_buf, leftover = False, bytearray(), b""
+                raw_bytes, pcm_bytes = 0, 0
+                async for raw_chunk in resp.aiter_bytes():
+                    if not raw_chunk:
+                        continue
+                    raw_bytes += len(raw_chunk)
+                    aligned_data, header_parsed, leftover, detected_sr = _process_tts_chunk(
+                        raw_chunk, header_parsed, header_buf, leftover
+                    )
+                    self.sample_rate = detected_sr or self.sample_rate
+                    if aligned_data:
+                        pcm_bytes += len(aligned_data)
+                        yield aligned_data
+
+                if leftover:
+                    logger.warning(
+                        "Dữ liệu PCM từ TTS không hợp lệ (stream kết thúc với %d byte lẻ). Căn chỉnh 1 byte null để bảo toàn sample 16-bit.",
+                        len(leftover),
+                    )
+                    padded = leftover + b"\x00"
+                    pcm_bytes += len(padded)
+                    yield padded
+
+                _validate_tts_stream_result(header_parsed, header_buf, raw_bytes, pcm_bytes)
+        except httpx.TimeoutException as exc:
+            raise TTSError(f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT") from exc
+        except httpx.RequestError as exc:
+            raise TTSError(f"Lỗi kết nối tới TTS: {exc}", code="TTS_CONNECTION_ERROR") from exc
+
+
 # --- Hàm chính gọi TTS ---
-async def tts_stream(text: str) -> AsyncIterator[bytes]:
-    """Gọi ZeroTTS HTTP stream và yield từng khối byte PCM 16-bit đã bỏ WAV header và căn chẵn byte."""
-    if not settings.tts_base_url:
-        raise TTSError("TTS_BASE_URL chưa cấu hình.", code="CONFIG_ERROR")
-    clean_text = text.strip()
-    if not clean_text:
-        return
-    url = settings.tts_stream_url
-    timeout = settings.tts_timeout_seconds
-    client = get_http_client()
-    try:
-        async with client.stream(
-            "POST",
-            url,
-            json={"text": clean_text, "voice": settings.tts_voice},
-            timeout=httpx.Timeout(timeout, connect=10.0),
-        ) as resp:
-            if resp.status_code != 200:
-                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
-                raise TTSError(f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}", code=f"HTTP_{resp.status_code}")
-
-            header_parsed, header_buf, leftover = False, bytearray(), b""
-            raw_bytes, pcm_bytes = 0, 0
-            async for raw_chunk in resp.aiter_bytes():
-                if not raw_chunk:
-                    continue
-                raw_bytes += len(raw_chunk)
-                aligned_data, header_parsed, leftover = _process_tts_chunk(raw_chunk, header_parsed, header_buf, leftover)
-                if aligned_data:
-                    pcm_bytes += len(aligned_data)
-                    yield aligned_data
-
-            if leftover:
-                logger.warning(
-                    "Dữ liệu PCM từ TTS không hợp lệ (stream kết thúc với %d byte lẻ). Căn chỉnh 1 byte null để bảo toàn sample 16-bit.",
-                    len(leftover),
-                )
-                padded = leftover + b"\x00"
-                pcm_bytes += len(padded)
-                yield padded
-
-            _validate_tts_stream_result(header_parsed, header_buf, raw_bytes, pcm_bytes)
-    except httpx.TimeoutException as exc:
-        raise TTSError(f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT") from exc
-    except httpx.RequestError as exc:
-        raise TTSError(f"Lỗi kết nối tới TTS: {exc}", code="TTS_CONNECTION_ERROR") from exc
+def tts_stream(text: str) -> _TTSAudioStream:
+    """Gọi ZeroTTS HTTP stream và trả về async iterator PCM 16-bit kèm `sample_rate` thực tế từ WAV."""
+    return _TTSAudioStream(text)
 
 
 # =============================================================================
@@ -574,10 +595,8 @@ class SmartTurnDetector:
             return 0.0
         audio_f32 = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         # Chuẩn hóa zero-mean, unit-variance trước khi pad trái đúng yêu cầu của Smart Turn v3.2
-        mean = np.mean(audio_f32)
-        centered = audio_f32 - mean
-        var = np.mean(centered * centered)
-        audio_f32 = centered / np.sqrt(var + 1e-7)
+        centered = audio_f32 - np.mean(audio_f32)
+        audio_f32 = centered / np.sqrt(np.mean(centered * centered) + 1e-7)
         if len(audio_f32) < max_samples:
             audio_f32 = np.pad(audio_f32, (max_samples - len(audio_f32), 0), mode="constant")
 

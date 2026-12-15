@@ -1,161 +1,164 @@
-# 02 -- Luồng hội thoại thời gian thực, Smart Turn và ngắt lời
+# 02 -- Luồng hội thoại thời gian thực, Smart Turn và Barge-in
 
-**Phiên bản:** 2.0 (Kiến trúc hội thoại hợp nhất)
+**Phiên bản:** 3.0
 
 ## 1. Các khái niệm cốt lõi
 
-- **Session:** Phiên kết nối Voice giữa client và backend gateway, duy trì qua nhiều lượt hỏi/đáp liên tục trong RAM.
-- **Turn:** Một lượt tương tác hoàn chỉnh: người dùng nói và Voicebot xử lý phản hồi bằng văn bản lẫn giọng nói.
-- **STT session:** Một kết nối WebSocket độc lập tới API ASR (Qwen3-ASR) cho từng turn cụ thể (`start` → gửi binary audio → `finish` → `final` → server đóng kết nối).
-- **VAD (Voice Activity Detection):** Phát hiện biên đoạn tiếng nói thời gian thực (sử dụng Silero VAD tích hợp trong luồng STT).
-- **Turn detection:** Đánh giá người dùng đã kết thúc ý định nói hay chưa bằng mô hình âm học **Smart Turn v3.2 ONNX** kết hợp cơ chế timeout im lặng an toàn.
+- **Session (`VoiceSession`):** Phiên kết nối WebSocket giữa frontend và backend, tồn tại trong RAM qua nhiều lượt hỏi/đáp liên tiếp.
+- **Turn (`TurnState`):** Một lượt tương tác gồm pha nghe (`listening`), suy nghĩ (`thinking`) và phát giọng nói (`speaking`), được định danh duy nhất bởi `turn_id`.
+- **STT Session (`STTClient`):** Một kết nối WebSocket tới Qwen3-ASR mở theo nhu cầu cho từng lượt nghe (`start` → binary PCM → `finish` → `final` → đóng kết nối). Hệ thống **không** giữ kết nối STT dự phòng khi bot đang nói để tránh chiếm slot ASR.
+- **Phân biệt hai cơ chế phát hiện giọng nói:**
+  - **Speech Onset Detection (Frontend `MicProcessor`):** Phát hiện người dùng *bắt đầu nói* trong lúc bot đang `thinking`/`speaking` để kích hoạt **Barge-in** tức thì.
+  - **End-of-Turn Detection (Backend Silero VAD + Smart Turn v3.2 ONNX):** Phát hiện người dùng đã *nói xong* trong pha `listening` để tự động chốt lượt và gọi LLM.
 
 ---
 
-## 2. Luồng hội thoại thời gian thực (Real-time Conversational Flow)
+## 2. Luồng hội thoại bình thường
 
-Hệ thống hoạt động theo cơ chế đàm thoại hai chiều liên tục. Người dùng có thể đàm thoại tự nhiên (hệ thống tự động phát hiện dứt câu) hoặc sử dụng các nút tương tác nhanh trên giao diện để điều khiển lượt nói.
-
-``` mermaid
+```mermaid
 sequenceDiagram
     participant U as User
-    participant FE as Frontend (Web Audio)
-    participant GW as main.py (Gateway)
-    participant VC as voice.py (Orchestrator)
-    participant STT as Qwen3-ASR API
+    participant FE as Frontend (app.js + audio.js + MicProcessor)
+    participant GW as main.py
+    participant VC as voice.py (VoiceSession)
+    participant STT as Qwen3-ASR (Silero VAD)
     participant TURN as Smart Turn v3.2
-    participant LLM as Qwen 27B Chat
-    participant TTS as Zero-TTS Streaming
+    participant LLM as Qwen 27B (SSE)
+    participant TTS as Zero-TTS (Stream)
 
-    U->>FE: Bấm "Bắt đầu nói" (hoặc tự nghe lại lượt sau)
-    FE->>GW: turn.start
-    GW->>VC: start_turn()
-    VC->>STT: STTClient.connect() + start JSON
-    STT-->>VC: ready
-    Note over VC: Chuyển trạng thái sang LISTENING
+    U->>FE: Bấm "Bắt đầu nói" (hoặc tự nghe tiếp lượt sau)
+    FE->>FE: audio.ensureReady() -> WebRTC AEC loopback + lọc HP/LP + MicProcessor
+    FE->>GW: {"type": "turn.start"}
+    GW->>VC: start_turn() -> _open_listening_turn()
+    VC-->>FE: voice.state (state="listening", turn_id) ngay (không chặn WS)
+    VC->>STT: _connect_stt() -> STTClient.connect() + start JSON (đệm FIFO audio trong lúc chờ)
+    STT-->>VC: ready -> _flush_stt_queue() gắn listener & xả FIFO
 
-    loop Thu và truyền âm thanh
+    loop Mỗi 100 ms khi đang nói (chế độ streaming)
         U->>FE: Giọng nói liên tục
-        FE->>GW: Binary PCM16LE frames (16 kHz mono)
+        FE->>GW: Binary PCM16LE (16 kHz, 3200 bytes)
         GW->>VC: handle_audio_frame()
-        VC->>STT: Chuyển tiếp Binary audio frames
-        STT-->>VC: transcript.partial (văn bản cộng dồn)
+        VC->>VC: turn.buffer_audio() (đệm vòng ~8s cho Smart Turn)
+        VC->>STT: send_audio(pcm)
+        STT-->>VC: partial / vad
         VC-->>FE: transcript.partial
-        FE-->>U: Hiển thị văn bản tạm thời
     end
 
-    STT-->>VC: VAD event (speech_ended)
-    VC->>TURN: smart_turn_detector.predict(turn.get_audio())
-    TURN-->>VC: Xác suất dứt câu (prob >= 0.70)
-    Note over VC: finish_turn() chuyển state -> THINKING (hoặc nhận turn.finish từ UI)
+    STT-->>VC: vad = speech_ended
+    VC->>TURN: _run_smart_turn() (0.3s, +0.7s, +1.0s) -> predict(audio)
+    TURN-->>VC: prob >= 0.70
+    VC->>VC: finish_turn() -> state="thinking"
+    VC-->>FE: voice.state (state="thinking")
+    FE->>FE: Chuyển MicProcessor sang chế độ barge_in (giữ micro chạy)
 
-    VC->>STT: _process_turn() -> STTClient.finish()
+    VC->>STT: _process_turn() -> stt.finish() -> đóng kết nối STT
     STT-->>VC: final transcript
-    VC-->>FE: transcript.final (chốt câu hỏi)
+    VC-->>FE: transcript.final
 
-    par LLM Streaming & Dual-channel processing
-        VC->>LLM: _produce_llm() -> services.llm_stream(messages)
-        loop Stream text deltas
-            LLM-->>VC: Chunk text delta
-            VC-->>FE: assistant.text.delta (Hiển thị toàn văn ngay lập tức)
-            VC->>VC: TTSStreamer tách câu & chuẩn hóa tiếng Việt
+    par Dual-channel Streaming (TaskGroup fail-fast)
+        VC->>LLM: _produce_llm() -> llm_stream(messages)
+        loop Từng token delta
+            LLM-->>VC: delta
+            VC-->>FE: assistant.text.delta
+            VC->>VC: TTSStreamer -> clean_md -> normalize_tts -> split_tts -> queue
         end
-        LLM-->>VC: Kết thúc LLM stream
-        VC-->>FE: assistant.text.done
-    and TTS Chunked Streaming (Producer - Consumer)
-        loop Với từng câu hoàn chỉnh từ TTSStreamer
-            VC->>TTS: POST /tts/stream (văn bản đã chuẩn hóa)
-            loop Stream audio chunks
-                TTS-->>VC: Chunk audio (WAV bóc header -> PCM 48 kHz)
-                VC-->>FE: assistant.audio.chunk (JSON) + Binary Payload
-                FE-->>U: Lập lịch phát âm thanh mượt mà (Zero-latency)
-            end
+        VC-->>FE: assistant.text.done (commit cặp user/assistant vào history)
+    and
+        loop Từng câu từ queue
+            VC->>TTS: tts_stream(sentence) (bóc WAV header, căn chẵn 16-bit)
+            TTS-->>VC: PCM 48 kHz chunks
+            VC-->>FE: voice.state("speaking") + [assistant.audio.chunk JSON + Binary PCM]
+            FE-->>U: playPcm() lập lịch AudioBufferSourceNode qua AEC loopback
         end
-        VC-->>FE: assistant.audio.done
+        VC-->>FE: assistant.audio.done + spawn _fallback()
     end
 
-    Note over VC: Chuyển trạng thái sang IDLE (sẵn sàng cho lượt tiếp theo)
+    FE->>FE: Đợi playingSources rỗng
+    FE->>GW: {"type": "playback.done", "turn_id": "..."}
+    GW->>VC: set_state(IDLE)
+    FE->>FE: queueNextTurn() (chờ 600 ms ở chế độ barge_in yên lặng rồi turn.start)
 ```
 
 ---
 
-## 3. Cơ chế phát hiện kết thúc lượt hai tầng (VAD + Smart Turn)
+## 3. Luồng Barge-in (Ngắt lời tự nhiên khi bot đang xử lý hoặc phát tiếng)
 
-Để mang lại trải nghiệm đàm thoại tự nhiên mà không cần người dùng phải bấm nút dừng:
+Micro luôn duy trì hoạt động trong `thinking`, `speaking` và khoảng chờ 600 ms giữa hai lượt. `MicProcessor` ghi liên tục vào ring buffer **400 ms** (`6400` mẫu @ 16 kHz) và phân tích từng khung **20 ms** (`320` mẫu).
 
-1. **Tầng 1 -- Silero VAD (Real-time Speech Framing):**
-   - Nhận diện sự kiện `speech_started` và `speech_ended` từ luồng ASR.
-   - Khi có `speech_started`, hệ thống ghi nhận thời điểm bắt đầu nói và reset bộ đếm im lặng.
-   - Khi có `speech_ended`, hệ thống nhận biết người dùng tạm ngưng nghỉ âm thanh.
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant WP as MicProcessor (AudioWorklet)
+    participant FE as app.js + audio.js
+    participant VC as voice.py (VoiceSession)
+    participant STT as Qwen3-ASR (Lượt mới)
 
-2. **Tầng 2 -- Smart Turn v3.2 ONNX (Semantic Turn Completion):**
-   - VAD chỉ nhận biết khoảng im lặng chứ không biết người dùng đã nói hết câu hay chỉ ngập ngừng giữa câu.
-   - Ngay khi VAD báo `speech_ended`, backend trích xuất `turn_audio_buffer` (tối đa 8 giây âm thanh gần nhất) và đưa vào mô hình **Smart Turn v3.2 ONNX**.
-   - Nếu xác suất dứt câu `prob >= settings.smart_turn_threshold` (mặc định 0.70): Hệ thống kích hoạt kết thúc lượt nói ngay lập tức mà không cần chờ thêm.
+    Note over WP,VC: Bot đang ở thinking hoặc speaking (turn_1)
+    U->>WP: Bắt đầu nói đè lên giọng bot
+    WP->>WP: Kiểm tra Speech Onset (ngưỡng động + dải 300-3400 Hz + ZCR + tham chiếu TTS)
+    WP->>FE: postMessage("barge_in", preRollPcm 400 ms) & tự chuyển sang "streaming"
 
-3. **Cơ chế Timeout dự phòng (Safety Silence Fallback):**
-   - Nếu Smart Turn đánh giá chưa hết câu nhưng người dùng im lặng kéo dài vượt ngưỡng `smart_turn_fallback_seconds` (mặc định 5.0 giây), hệ thống sẽ tự động kích hoạt kết thúc lượt để tránh treo phiên. Quá trình suy luận của Smart Turn có timeout riêng `smart_turn_inference_timeout_seconds` (mặc định 3.0 giây).
-   - Tuyệt đối không kích hoạt timeout khi VAD vẫn đang báo trạng thái có tiếng nói (`is_vad_speaking = True`).
+    FE->>FE: 1. audio.stopPlayback() (ttsGain=0, mute audioEl, stop mọi AudioBufferSourceNode)
+    FE->>FE: 2. Đánh dấu discardedTurnId=turn_1, bargeInPending=true
+    FE->>VC: 3. Gửi JSON {"type": "turn.interrupt", "turn_id": "turn_1"}
+    FE->>VC: 4. Gửi ngay preRollPcm (chia khung 3200 B) + tiếp tục stream PCM mới
 
----
+    VC->>VC: interrupt_turn(): tạo turn_2 (stt_connecting=True)
+    VC->>VC: Chỉ hủy response_tasks (aclose LLM/TTS, đóng turn_1 cũ; giữ WS & history trước đó)
+    VC-->>FE: playback.stop (turn_1) + voice.state("listening", turn_2)
+    VC->>STT: _connect_stt() mở kết nối Qwen3-ASR mới bất đồng bộ
 
-## 4. Pipeline xử lý LLM Streaming và TTSStreamer TTS
+    loop Trong lúc STT đang bắt tay
+        FE->>VC: Binary PCM (pre-roll + âm đầu đang nói)
+        VC->>VC: buffer_audio() (Smart Turn) + buffer_pending_stt() (FIFO)
+    end
 
-Hệ thống triển khai kiến trúc **Dual-channel Streaming** độc lập giữa màn hình và kênh âm thanh:
-
-``` mermaid
-flowchart LR
-    A["LLM Text Deltas"] --> B["Kênh hiển thị màn hình\nassistant.text.delta"]
-    A --> C["TTSStreamer\n(Lọc markdown inline, link, URL)"]
-    C --> D["Tách câu theo ranh giới câu tự nhiên"]
-    D --> E["Hậu xử lý tiếng Việt\nnormalize_tts"]
-    E --> F["Queue đệm bất đồng bộ\nasyncio.Queue"]
-    F --> G["Zero-TTS HTTP Stream Adapter"]
-    G --> H["Bóc WAV header chunk 0\nCăn chỉnh byte chẵn"]
-    H --> I["Kênh âm thanh\nMetadata JSON + Binary Payload"]
+    STT-->>VC: ready
+    VC->>STT: Gắn listener + xả toàn bộ pending_stt_audio theo đúng thứ tự FIFO
+    Note over VC,STT: Tiếp tục nhận dạng & xử lý câu nói mới bình thường
 ```
 
-### Quy tắc an toàn:
-- **Lược bỏ thành phần trực quan:** Link Markdown, URL, ký hiệu inline (`*`, `_`, `` ` ``, `~`, `#`) và gạch đầu dòng được `TTSStreamer` làm sạch khỏi kênh đọc, nhưng vẫn giữ đầy đủ trên kênh hiển thị màn hình.
-- **Giới hạn độ dài phát âm (Capping):** Giới hạn tối đa 8 câu hoặc 600 ký tự đọc để tránh bot nói quá dài làm nghẽn hội thoại. Khi vượt ngưỡng, tự động bổ sung câu thông báo: *"Phần còn lại đã được hiển thị trên màn hình."*
-- **Chuẩn hóa tiếng Việt cho giọng đọc:** Tự động đọc đúng số ghép, tiền tệ (`VNĐ`, `đồng`), số điện thoại, ngày tháng, địa chỉ và đơn vị đo lường.
+### Cơ chế chống kích hoạt nhầm (False Barge-in & Echo)
+1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
+2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo mức năng lượng TTS thực tế đang phát với peak-hold **300 ms** (`REF_HOLD_FRAMES = 15`) và cửa sổ bảo vệ hội tụ AEC **240 ms** (`AEC_GUARD_FRAMES = 12`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
+3. **Ngưỡng động & xác nhận đa frame:** Cập nhật nền nhiễu thích ứng hai chiều khi yên lặng (chỉ chạy trong chế độ `barge_in` khi loa tắt và không có giọng nói, nên không bị giọng người dùng trong pha `streaming` kéo lệch), yêu cầu năng lượng tập trung trong dải thoại `300–3400 Hz`, ZCR hợp lệ, và xác nhận liên tiếp **120 ms** (yên lặng) / **160 ms** (đang phát có AEC) / **200 ms** (không AEC), có dung sai 1–2 frame cho khoảng đóng phụ âm ngắn (20–40 ms) trong tiếng Việt nhiều âm tiết.
 
 ---
 
-## 5. Cơ chế hủy lượt thoại tức thì (`session.cancel`)
+## 4. Cơ chế phát hiện kết thúc lượt (Silero VAD + Smart Turn v3.2)
 
-Khi người dùng bấm **Dừng nói** trong lúc bot đang nghe (`LISTENING`), xử lý (`THINKING`) hoặc phát âm thanh (`SPEAKING`), client dừng loa/mic ngay và gửi `session.cancel` để hủy lượt hiện tại (`cancel_turn()`). Riêng nút **Hội thoại mới** (`btnReset`) đóng WebSocket hiện tại (kích hoạt `session.close()` xóa sạch lịch sử) và mở kết nối WebSocket mới:
+Chỉ chạy trong pha `listening` để quyết định khi nào người dùng đã dứt câu:
 
-``` mermaid
-flowchart TD
-    A["Người dùng bấm Dừng nói / gửi session.cancel"] --> B["Frontend dừng phát & xóa AudioBufferSourceNode"]
-    B --> C["Backend nhận session.cancel"]
-    C --> D["Đóng STTClient & hủy các task LLM/TTS đang chạy"]
-    D --> E["Gửi playback.stop & chuyển state về IDLE"]
-```
-
-### Nguyên tắc bảo đảm:
-- **Frontend phản hồi tức thì:** Dừng phát âm thanh và xóa hàng đợi audio ngay khi bấm dừng hoặc nhận `playback.stop`.
-- **Chặn rò rỉ dữ liệu cũ:** Backend và frontend kiểm tra chặt chẽ `turn_id`: mọi audio chunk hoặc text delta còn sót lại của turn cũ trên đường truyền đều bị bỏ qua.
-- **Không ghi lịch sử dở dang:** Lượt bị hủy trước khi LLM hoàn tất không được lưu vào `session.history`.
+1. **Tầng 1 — Silero VAD (từ Qwen3-ASR):** Phát `speech_started` (hủy `no_speech_task` và `smart_turn_task`) và `speech_ended` (kích hoạt đánh giá Smart Turn).
+2. **Tầng 2 — Smart Turn v3.2 ONNX (`_run_smart_turn`):** Sau `speech_ended`, chạy dự đoán theo lịch giãn dần **0.3 s → +0.7 s (1.0 s) → +1.0 s (2.0 s)** trên tối đa 8 giây cuối trong `turn_audio_buffer` (timeout suy luận `3.0 s`). Khi xác suất `prob >= 0.70`, tự động gọi `finish_turn()`.
+3. **Tầng 3 — Timeout an toàn (`is_silence_timeout` & `_watch_no_speech_timeout`):**
+   - Hoàn toàn không có tiếng nói sau `turn_no_speech_timeout_seconds` (mặc định `12.0 s`): tự động `cancel_turn()` về `IDLE`.
+   - Đã có tiếng nói nhưng im lặng vượt `smart_turn_fallback_seconds` (mặc định `5.0 s` khi có Smart Turn) hoặc `no_smart_turn_silence_seconds` (mặc định `1.5 s` khi không nạp được model Smart Turn): tự động `finish_turn()`.
+   - Phòng kẹt gói `speech_ended` khi `is_vad_speaking=True`: tự chốt sau `max(8.0, fallback * 2)` giây kể từ mốc tiếng nói/partial gần nhất.
 
 ---
 
-## 6. Quản lý lịch sử hội thoại (History Management)
+## 5. Dual-channel Streaming & Chuẩn hóa TTS
 
-- **Nguyên tắc đồng bộ theo cặp (Pairwise Commit):**
-  - Không ghi `user` vào lịch sử trước khi LLM hoàn thành.
-  - Chỉ commit đồng thời cả cặp tin nhắn `user` và `assistant` vào `session.history` khi lượt phản hồi LLM hoàn tất trọn vẹn (`assistant.text.done`).
-  - Nếu LLM gặp lỗi mạng/API, trả về kết quả rỗng hoặc người dùng ngắt lời giữa chừng (Barge-in), cả câu hỏi của user lẫn câu trả lời dở dang của assistant đều không được lưu, tránh tuyệt đối lỗi lệch cặp hội thoại (hai tin nhắn `user` liên tiếp nhau).
-- **Không ghi dữ liệu tạm:** Transcript dạng `partial` không bao giờ được đưa vào lịch sử chính thức.
-- **Giới hạn cửa sổ ngữ cảnh:** Giới hạn tối đa 8 cặp hội thoại gần nhất (`VOICE_MAX_HISTORY_PAIRS`) trong bộ nhớ RAM để đảm bảo latency của LLM luôn tối ưu.
+- **Kênh hiển thị:** Token từ `llm_stream()` được đẩy nguyên văn qua `assistant.text.delta` và chốt bằng `assistant.text.done`.
+- **Kênh âm thanh:** `TTSStreamer` lọc Markdown/URL (`clean_md`), tách câu theo dấu kết câu, gộp câu ngắn (`< 8` ký tự), giới hạn tối đa **8 câu / 600 ký tự** (vượt ngưỡng tự đọc thêm *"Phần còn lại đã được hiển thị trên màn hình."*), chuẩn hóa phát âm tiếng Việt (`normalize_tts`) và cắt đoạn ≤ 450 ký tự (`split_tts`) trước khi đưa qua `asyncio.Queue(maxsize=8)` tới `tts_stream()`.
+- **Lọc rỗng / từ đệm:** Nếu `final_text` rỗng hoặc `is_filler(final_text)` đúng, hệ thống bỏ qua LLM và gọi `_speak_prompt()` phát câu nhắc ngắn qua Zero-TTS mà không ghi vào `history`.
 
 ---
 
-## 7. Vòng đời và dọn dẹp tài nguyên (Cleanup Lifecycle)
+## 6. Phân biệt Barge-in, Dừng nói và Hội thoại mới
 
-Khi kết thúc cuộc gọi hoặc khi người dùng ngắt kết nối WebSocket:
-1. Hủy toàn bộ các tác vụ nền đang chạy (`session.cancel_tasks()`).
-2. Đóng kết nối WebSocket tới STT server và giải phóng HTTP stream của TTS.
-3. Xóa bộ đệm âm thanh `turn_audio_buffer` và giải phóng cấu trúc phiên khỏi bộ nhớ RAM.
-4. Cơ chế dọn dẹp bảo đảm tính **idempotent**: thực thi an toàn nhiều lần mà không gây lỗi biệt lệ hay rò rỉ tài nguyên.
+| Thao tác | Event gửi backend | Hành vi |
+| :--- | :--- | :--- |
+| **Barge-in tự động** (nói đè khi bot `thinking`/`speaking`) | `turn.interrupt` + pre-roll PCM | Cắt loa ngay, chỉ hủy `response_tasks` của lượt cũ, giữ WebSocket & lịch sử cũ, mở lượt STT mới ngay lập tức |
+| **Gửi** (`btnFinish` khi đang `listening`) | Flush worklet → `turn.finish` | Chốt lượt nghe thủ công, chuyển `thinking` ngay |
+| **Dừng nói** (`btnStop`) | `session.cancel` | Cắt loa, nhả micro (`stop` worklet), hủy toàn bộ `active_tasks`, đóng STT và đưa phiên về `IDLE` |
+| **Hội thoại mới** (`btnReset`) | Đóng WebSocket cũ & mở mới | Dọn toàn bộ `VoiceSession` cũ (`session.close()` xóa sạch `history`), khởi tạo phiên trống mới |
+
+---
+
+## 7. Quản lý lịch sử & Dọn dẹp tài nguyên
+
+- **Pairwise Commit:** Chỉ ghi cặp `user` + `assistant` vào `session.history` trong `_finalize_llm()` sau khi LLM hoàn tất và lượt vẫn đang active (`not_error=True`). Lượt bị Barge-in, cancel hoặc lỗi không làm hỏng cặp hội thoại.
+- **Đóng stream tức thì:** `_closing_stream()` gọi `aclose()` trực tiếp lên async generator `llm_stream()` và `tts_stream()` ngay khi `break`/`return`/`CancelledError`, tránh rò rỉ kết nối HTTP keep-alive.
+- **Dọn dẹp STT không rò rỉ slot:** `TurnState.cancel_connect()` và `TurnState.close()` đảm bảo hủy xong `stt_connect_task` và đóng `STTClient` trước khi mở kết nối mới; `_process_turn()` luôn đóng `stt` trong `finally`. `VoiceSession.close()` đảm bảo idempotent khi WebSocket ngắt kết nối đột ngột.

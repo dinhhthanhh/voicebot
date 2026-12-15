@@ -20,7 +20,6 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY --chown=appuser:appuser backend/ ./backend/
-COPY --chown=appuser:appuser frontend/ ./frontend/
 
 USER appuser
 

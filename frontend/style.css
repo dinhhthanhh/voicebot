@@ -157,21 +157,21 @@ button.btn-ctrl {
 }
 
 
-    .box:empty::before {
-        content: attr(data-placeholder);
-        color: #888;
-        font-style: italic;
-    }
+.box:empty::before {
+    content: attr(data-placeholder);
+    color: #888;
+    font-style: italic;
+}
 
-    button.btn-ctrl:disabled {
-        opacity: 0.55;
-        cursor: not-allowed;
-    }
+button.btn-ctrl:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
 
-    /* Error Notice */
-    #err {
-        color: #d32f2f;
-        font-weight: 500;
-        min-height: 20px;
-        font-size: 14px;
-    }
+/* Error Notice */
+#err {
+    color: #d32f2f;
+    font-weight: 500;
+    min-height: 20px;
+    font-size: 14px;
+}

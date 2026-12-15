@@ -69,13 +69,18 @@ class Settings(BaseSettings):
     turn_max_audio_bytes: int = 256_000
     turn_no_speech_timeout_seconds: float = 12.0
 
-    # --- Frontend & Smart Turn ---
-    frontend_dir: Path = _ROOT_DIR / "frontend"
+    # --- Smart Turn ---
     smart_turn_model_path: Path = _ROOT_DIR / "models" / "smart-turn-v3.2-cpu.onnx"
     smart_turn_threshold: float = 0.70
     smart_turn_inference_timeout_seconds: float = 3.0
     smart_turn_fallback_seconds: float = 5.0
+    no_smart_turn_silence_seconds: float = 1.5
     smart_turn_max_workers: int = 2
+
+    @field_validator("smart_turn_model_path")
+    @classmethod
+    def _resolve_model_path(cls, v: Path) -> Path:
+        return v if v.is_absolute() else _ROOT_DIR / v
 
     @field_validator("llm_system_prompt")
     @classmethod

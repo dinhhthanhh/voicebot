@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.staticfiles import StaticFiles
 
 from backend import services
 from backend.config import settings
@@ -37,9 +36,7 @@ async def lifespan(_app: FastAPI):
     await services.close_http_client()
 
 
-app = FastAPI(
-    lifespan=lifespan,
-)
+app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/health")
@@ -56,14 +53,15 @@ async def _handle_ws_message(session: VoiceSession, message: Mapping[str, Any]) 
     if (text := message.get("text")) is not None:
         try:
             payload = json.loads(text)
-            if not isinstance(payload, dict):
-                await session.emit_event(
-                    "session.error", code="INVALID_PAYLOAD", message="Payload phải là JSON object."
-                )
-                return
-            await session.handle_event(payload)
         except json.JSONDecodeError:
             await session.emit_event("session.error", code="INVALID_JSON", message="JSON không hợp lệ.")
+            return
+        if not isinstance(payload, dict):
+            await session.emit_event(
+                "session.error", code="INVALID_PAYLOAD", message="Payload phải là JSON object."
+            )
+            return
+        await session.handle_event(payload)
     elif (pcm_bytes := message.get("bytes")) is not None:
         await session.handle_audio_frame(pcm_bytes)
 
@@ -98,9 +96,6 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     finally:
         await session.close()
 
-
-if settings.frontend_dir.is_dir():
-    app.mount("/", StaticFiles(directory=str(settings.frontend_dir), html=True), name="frontend")
 
 if __name__ == "__main__":
     import uvicorn

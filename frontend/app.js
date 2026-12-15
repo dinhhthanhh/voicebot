@@ -1,10 +1,10 @@
 /**
- * Voicebot Demo - Frontend Client (app.js)
- * Tích hợp AudioWorklet 16kHz + Butterworth filter, PCM 48kHz scheduling.
+ * Voicebot Demo - UI & WebSocket Controller (app.js)
+ * Tách phần Web Audio / AEC / playback sang audio.js và AudioWorklet sang mic-processor.js.
  */
 
 (() => {
-    const DEFAULT_TTS_SR = 48000;
+    const PCM_FRAME_BYTES = 3200; // 100 ms @ 16 kHz PCM16LE
 
     const STATE_LABELS = {
         idle: "Rảnh",
@@ -15,6 +15,9 @@
     };
 
     const RETRYABLE_ERROR_CODES = new Set([
+        "OVERLOADED",
+        "QUEUE_TIMEOUT",
+        "MODEL_INFERENCE_FAILED",
         "STT_TIMEOUT",
         "STT_CONNECT_FAILED",
         "STT_SEND_ERROR",
@@ -31,32 +34,20 @@
         "TTS_STREAM_ERROR",
     ]);
 
-    // Trạng thái kết nối & đàm thoại
+    // Trạng thái WebSocket, lượt thoại & Barge-in
     let ws = null;
-    let currentTurnId = null;
+    let currentTurnId = null;      // Lượt thoại hiện hành đã được backend xác nhận
+    let discardedTurnId = null;    // Lượt vừa bị ngắt/hủy để chặn gói cũ đến trễ
+    let interruptedTurnId = null;  // Lượt vừa bị Barge-in (cho phép hiển thị lỗi nếu backend vào ERROR trước)
     let serverState = "idle";
     let recording = false;
     let callActive = false;
-    let discarding = false;
-
-    // Web Audio Context & Nodes
-    let audioCtx = null;
-    let micStream = null;
-    let micSource = null;
-    let processorNode = null;
-    let workletRegistered = false;
-    let onWorkletFlushed = null;
-    let ttsStreamDest = null;
-    let ttsAudioEl = null;
-    let aecPcs = [];
-
-    // Playback scheduling
-    let ttsSampleRate = DEFAULT_TTS_SR;
-    let playHead = 0;
-    const playingSources = new Set();
-    let waitAudioEndTimer = null;
-    let autoListenTimer = null;
+    let bargeInPending = false;
+    let turnStartPending = false;
+    let playbackBlocked = false;
     let pendingChunkMeta = null;
+    let awaitingPlaybackEnd = false;
+    let autoListenTimer = null;
 
     // DOM Elements
     const $ = (id) => document.getElementById(id);
@@ -78,104 +69,87 @@
         el.dataset.placeholder = text;
     };
 
-    // AudioWorklet Processor đa luồng resample 16kHz + đệm 100ms
-    const WORKLET_CODE = `
-class MicProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.resamplePhase = 0;
-    this.resamplePrevSample = null;
-    this.buf = new Float32Array(1600);
-    this.fill = 0;
-    this.port.onmessage = (e) => {
-      if (e.data?.type === 'reset') {
-        this.fill = 0;
-        this.resamplePhase = 0;
-        this.resamplePrevSample = null;
-      } else if (e.data?.type === 'flush') {
-        this.flush();
-      }
-    };
-  }
-  _sendPcm(flushed) {
-    if (this.fill === 0) {
-      if (flushed) this.port.postMessage({ flushed: true, pcm: null });
-      return;
-    }
-    const pcm = new ArrayBuffer(this.fill * 2);
-    const view = new DataView(pcm);
-    for (let i = 0; i < this.fill; i++) {
-      const s = Math.max(-1, Math.min(1, this.buf[i]));
-      view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    }
-    this.port.postMessage({ flushed, pcm }, [pcm]);
-    this.fill = 0;
-  }
-  flush() {
-    this._sendPcm(true);
-  }
-  process(inputs) {
-    const chunk = inputs[0]?.[0];
-    if (!chunk || chunk.length === 0) return true;
-    const ratio = sampleRate / 16000;
-    let pos = this.resamplePhase;
-    while (pos < chunk.length - 1) {
-      const idx = Math.floor(pos);
-      const p0 = pos < 0 ? (this.resamplePrevSample ?? chunk[0]) : chunk[idx];
-      const p1 = pos < 0 ? chunk[0] : chunk[idx + 1];
-      const frac = pos < 0 ? pos + 1 : pos - idx;
-      this.buf[this.fill++] = p0 + (p1 - p0) * frac;
-      if (this.fill === 1600) {
-        this._sendPcm(false);
-      }
-      pos += ratio;
-    }
-    this.resamplePhase = pos - chunk.length;
-    this.resamplePrevSample = chunk[chunk.length - 1];
-    return true;
-  }
-}
-registerProcessor('mic-processor', MicProcessor);
-`;
+    const log = (msg, cls = "info") => console.log(`[voicebot][${cls}]`, msg);
+    const setErr = (msg) => { errEl.textContent = msg || ""; };
+    const isWsOpen = () => Boolean(ws && ws.readyState === WebSocket.OPEN);
 
-    function log(msg, cls = "") {
-        console.log(`[voicebot][${cls || "info"}]`, msg);
-    }
-
-    function setErr(msg) {
-        errEl.textContent = msg || "";
-    }
-
-    function isWsOpen() {
-        return ws && ws.readyState === WebSocket.OPEN;
-    }
+    const audio = window.createVoiceAudio({
+        log,
+        onPlaybackChange: () => {
+            if (awaitingPlaybackEnd && !audio.isPlaying()) queueNextTurn(true);
+            refreshState();
+        },
+        onBargeIn: (preRollPcm, metrics) => handleBargeIn(preRollPcm, metrics),
+        onPcm: (pcm, expectingFlush) => {
+            const canSend = expectingFlush
+                || (callActive && recording && (bargeInPending || (serverState === "listening" && !audio.isPlaying())));
+            if (isWsOpen() && canSend) ws.send(pcm);
+        },
+    });
 
     function sendJson(obj) {
-        if (isWsOpen()) {
-            const str = JSON.stringify(obj);
-            log(str, "out");
-            ws.send(str);
+        if (!isWsOpen()) return;
+        const str = JSON.stringify(obj);
+        log(str, "out");
+        ws.send(str);
+    }
+
+    function resolveWsUrl() {
+        const fromQuery = new URLSearchParams(location.search).get("ws");
+        if (fromQuery) return fromQuery;
+        if (typeof window.VOICEBOT_WS_URL === "string" && window.VOICEBOT_WS_URL.trim()) {
+            return window.VOICEBOT_WS_URL.trim();
         }
+        const proto = location.protocol === "https:" ? "wss://" : "ws://";
+        if (!location.host) return "ws://127.0.0.1:8000/ws/voice";
+        const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+        if (isLocal && location.port && location.port !== "8000") {
+            return `${proto}${location.hostname}:8000/ws/voice`;
+        }
+        return `${proto}${location.host}/ws/voice`;
+    }
+
+    function shouldIgnoreEvent(m) {
+        if (m.type === "voice.state") {
+            const isOldTurn = Boolean(m.turn_id && m.turn_id === discardedTurnId);
+            // Cho phép `voice.state("error")` của đúng lượt vừa bị Barge-in hiển thị nếu backend vào ERROR trước
+            if (m.state === "error" && interruptedTurnId && m.turn_id === interruptedTurnId && !turnStartPending) {
+                return false;
+            }
+            if (turnStartPending || bargeInPending) {
+                return m.state !== "listening" || isOldTurn;
+            }
+            return isOldTurn;
+        }
+        if (m.type === "session.error") {
+            if (!m.turn_id) return false; // Lỗi giao thức (vd INVALID_JSON) luôn hiển thị
+            if (turnStartPending) return true;
+            if (interruptedTurnId && m.turn_id === interruptedTurnId) return false;
+            return m.turn_id !== currentTurnId;
+        }
+        return Boolean(m.turn_id && m.turn_id !== currentTurnId);
     }
 
     function connect() {
         if (ws) {
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onerror = null;
-            ws.onclose = null;
+            ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
             try { ws.close(); } catch (_) { }
             ws = null;
         }
 
         currentTurnId = null;
+        discardedTurnId = null;
+        interruptedTurnId = null;
         pendingChunkMeta = null;
+        playbackBlocked = false;
+        clearAutoListen();
+        audio.cancelFlush();
         serverState = "idle";
-        discarding = false;
+        bargeInPending = false;
+        turnStartPending = false;
 
-        const proto = location.protocol === "https:" ? "wss://" : "ws://";
-        const url = `${proto}${location.host}/ws/voice`;
-        log(`Đang kết nối tới ${url}...`, "info");
+        const url = resolveWsUrl();
+        log(`Đang kết nối tới ${url}...`);
         stateEl.textContent = "Đang kết nối...";
         connectionBadge.classList.remove("connected");
         connectionText.textContent = "Đang kết nối...";
@@ -189,7 +163,7 @@ registerProcessor('mic-processor', MicProcessor);
         }
 
         ws.onopen = () => {
-            log("WebSocket đã kết nối.", "info");
+            log("WebSocket đã kết nối.");
             connectionBadge.classList.add("connected");
             connectionText.textContent = "Đã kết nối";
             setErr("");
@@ -197,7 +171,7 @@ registerProcessor('mic-processor', MicProcessor);
         };
 
         ws.onclose = (e) => {
-            log(`WebSocket đã đóng (code=${e.code}).`, "info");
+            log(`WebSocket đã đóng (code=${e.code}).`);
             connectionBadge.classList.remove("connected");
             connectionText.textContent = "Mất kết nối";
             teardownCallState();
@@ -210,10 +184,12 @@ registerProcessor('mic-processor', MicProcessor);
 
     function onMessage(ev) {
         if (typeof ev.data !== "string") {
-            if (!pendingChunkMeta) return;
-            log(`Nhận audio chunk #${pendingChunkMeta.chunk_id}: ${ev.data.byteLength} bytes`, "bin-in");
+            const meta = pendingChunkMeta;
             pendingChunkMeta = null;
-            playPcm(ev.data);
+            if (!meta || bargeInPending || playbackBlocked) return;
+            if (meta.turn_id && meta.turn_id !== currentTurnId) return;
+            log(`Nhận audio chunk #${meta.chunk_id}: ${ev.data.byteLength} bytes`, "bin-in");
+            audio.playPcm(ev.data);
             return;
         }
 
@@ -225,78 +201,47 @@ registerProcessor('mic-processor', MicProcessor);
             return;
         }
 
-        const isMatchTurn = !m.turn_id || m.turn_id === currentTurnId;
+        if (m.type !== "assistant.audio.chunk") pendingChunkMeta = null;
+        if (shouldIgnoreEvent(m)) return;
 
         switch (m.type) {
-            case "voice.state": {
-                const prevState = serverState;
-                serverState = m.state;
-                if (m.turn_id) {
-                    currentTurnId = m.turn_id;
-                }
-                if (m.state === "listening") {
-                    clearAutoListenTimers();
-                    discarding = false;
-                    if (callActive) recording = true;
-                } else if (m.state === "thinking" || m.state === "speaking") {
-                    recording = false;
-                    resetAudioInputState();
-                } else if (m.state === "error") {
-                    clearAutoListenTimers();
-                    recording = false;
-                } else if (m.state === "idle") {
-                    recording = false;
-                    // Nếu TTS không phát âm thanh (không có assistant.audio.done), tự mở lại lượt nghe tiếp
-                    if (prevState === "thinking" && !isPlaying() && !waitAudioEndTimer) {
-                        queueNextTurn();
-                    } else if (prevState === "listening" && callActive) {
-                        // Backend chủ động hủy/timeout khi user im lặng hoàn toàn -> trả UI về nút Bắt đầu nói
-                        teardownCallState();
-                    }
-                }
-                refreshState();
+            case "voice.state":
+                handleVoiceState(m);
                 break;
-            }
             case "transcript.partial":
-                if (isMatchTurn) youBox.textContent = m.text || "";
+                youBox.textContent = m.text || "";
                 break;
             case "transcript.final":
-                if (isMatchTurn) {
-                    if (m.text) {
-                        youBox.textContent = m.text;
-                    } else {
-                        setPlaceholder(youBox, "(Không nhận diện được giọng nói)");
-                    }
-                    setPlaceholder(botBox, "Đang nhận phản hồi...");
-                }
+                if (m.text) youBox.textContent = m.text;
+                else setPlaceholder(youBox, "(Không nhận diện được giọng nói)");
+                setPlaceholder(botBox, "Đang nhận phản hồi...");
                 break;
-            case "assistant.text.delta":
-                if (isMatchTurn) {
-                    let delta = m.text || "";
-                    if (!botBox.textContent) delta = delta.replace(/^[\r\n\s]+/, "");
-                    if (delta) botBox.textContent += delta;
-                }
+            case "assistant.text.delta": {
+                let delta = m.text || "";
+                if (!botBox.textContent) delta = delta.replace(/^[\r\n\s]+/, "");
+                if (delta) botBox.textContent += delta;
                 break;
+            }
             case "assistant.text.done":
-                if (isMatchTurn && m.text) botBox.textContent = m.text.trim();
+                if (m.text) botBox.textContent = m.text.trim();
                 break;
             case "assistant.audio.chunk":
-                if (isMatchTurn) {
+                if (!bargeInPending && !playbackBlocked) {
                     pendingChunkMeta = m;
-                    if (m.sample_rate) ttsSampleRate = m.sample_rate;
-                } else {
-                    pendingChunkMeta = null;
+                    audio.setSampleRate(m.sample_rate);
                 }
                 break;
             case "assistant.audio.done":
-                if (isMatchTurn) scheduleAutoListen();
+                if (playbackBlocked) break;
+                if (audio.isPlaying()) awaitingPlaybackEnd = true;
+                else queueNextTurn(true);
                 break;
             case "playback.stop":
-                if (isMatchTurn) {
-                    stopPlayback();
-                }
+                stopPlayback();
                 break;
             case "session.error": {
+                bargeInPending = false;
+                turnStartPending = false;
                 const code = m.code ? `[${m.code}] ` : "";
                 const baseMsg = m.message || "Lỗi xử lý phiên.";
                 const hint = m.code && RETRYABLE_ERROR_CODES.has(m.code)
@@ -309,264 +254,156 @@ registerProcessor('mic-processor', MicProcessor);
         }
     }
 
-    async function setupAecLoopback() {
-        if (ttsAudioEl || !audioCtx) return;
-        let pc1 = null;
-        let pc2 = null;
-        try {
-            ttsStreamDest = audioCtx.createMediaStreamDestination();
-            pc1 = new RTCPeerConnection();
-            pc2 = new RTCPeerConnection();
+    function handleVoiceState(m) {
+        const prevState = serverState;
+        const prevTurnId = currentTurnId;
+        serverState = m.state;
+        if (m.turn_id) currentTurnId = m.turn_id;
+        else if (m.state === "idle") currentTurnId = null;
 
-            pc1.onicecandidate = (e) => e.candidate && pc2.addIceCandidate(e.candidate);
-            pc2.onicecandidate = (e) => e.candidate && pc1.addIceCandidate(e.candidate);
+        if (m.state !== "listening" || (m.turn_id && m.turn_id !== prevTurnId)) audio.cancelFlush();
+        bargeInPending = false;
+        turnStartPending = false;
+        recording = false;
 
-            const audioEl = document.createElement("audio");
-            audioEl.autoplay = true;
-
-            pc2.ontrack = (e) => {
-                audioEl.srcObject = e.streams[0];
-                audioEl.play().catch(() => { });
-            };
-
-            ttsStreamDest.stream.getTracks().forEach((track) => pc1.addTrack(track, ttsStreamDest.stream));
-
-            const offer = await pc1.createOffer();
-            await pc1.setLocalDescription(offer);
-            await pc2.setRemoteDescription(offer);
-
-            const answer = await pc2.createAnswer();
-            await pc2.setLocalDescription(answer);
-            await pc1.setRemoteDescription(answer);
-            aecPcs = [pc1, pc2];
-            ttsAudioEl = audioEl;
-        } catch (e) {
-            console.warn("Không thể khởi tạo AEC loopback, dùng audioCtx.destination dự phòng:", e);
-            try { pc1?.close(); } catch (_) { }
-            try { pc2?.close(); } catch (_) { }
-            ttsStreamDest = null;
-            ttsAudioEl = null;
-        }
-    }
-
-    async function ensureAudio() {
-        if (!audioCtx) audioCtx = new AudioContext();
-        if (audioCtx.state === "suspended") await audioCtx.resume();
-        await setupAecLoopback();
-        if (!micStream) {
-            micStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    channelCount: 1,
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: false, // Tắt AGC để không tự động khuếch đại tiếng người nói ở xa / đồng nghiệp
-                },
-            });
-            micSource = audioCtx.createMediaStreamSource(micStream);
-
-            // Highpass filter 85Hz (Q=0.7) lọc tạp âm trầm, tiếng quạt gió, điều hòa, rung chấn bàn
-            const hp = audioCtx.createBiquadFilter();
-            hp.type = "highpass";
-            hp.frequency.value = 85;
-            hp.Q.value = 0.707;
-
-            // Butterworth bậc 4 (7.2 kHz)
-            const lp1 = audioCtx.createBiquadFilter();
-            lp1.type = "lowpass"; lp1.frequency.value = 7200; lp1.Q.value = 0.5411961;
-            const lp2 = audioCtx.createBiquadFilter();
-            lp2.type = "lowpass"; lp2.frequency.value = 7200; lp2.Q.value = 1.306563;
-            micSource.connect(hp);
-            hp.connect(lp1);
-            lp1.connect(lp2);
-
-            if (!workletRegistered) {
-                const blob = new Blob([WORKLET_CODE], { type: "application/javascript" });
-                const workletUrl = URL.createObjectURL(blob);
-                await audioCtx.audioWorklet.addModule(workletUrl);
-                URL.revokeObjectURL(workletUrl);
-                workletRegistered = true;
+        if (m.state === "listening") {
+            clearAutoListen();
+            discardedTurnId = null;
+            interruptedTurnId = null;
+            playbackBlocked = false;
+            if (callActive) {
+                recording = true;
+                audio.setMode("streaming");
             }
-
-            processorNode = new AudioWorkletNode(audioCtx, "mic-processor");
-            processorNode.port.onmessage = (e) => {
-                const { flushed, pcm } = e.data || {};
-                if (
-                    pcm &&
-                    isWsOpen() &&
-                    (flushed || (callActive && recording && !isBotBusy()))
-                ) {
-                    ws.send(pcm);
-                }
-                if (flushed && typeof onWorkletFlushed === "function") {
-                    const cb = onWorkletFlushed;
-                    onWorkletFlushed = null;
-                    cb();
-                }
-            };
-            lp2.connect(processorNode);
-            const mute = audioCtx.createGain();
-            mute.gain.value = 0;
-            processorNode.connect(mute);
-            mute.connect(audioCtx.destination);
+        } else if (m.state === "thinking" || m.state === "speaking") {
+            if (callActive) audio.setMode("barge_in", { botSpeaking: m.state === "speaking", keepPreRoll: true });
+        } else if (m.state === "error") {
+            clearAutoListen();
+            discardedTurnId = null;
+            interruptedTurnId = null;
+            audio.setMode("idle");
+        } else if (m.state === "idle") {
+            if (prevState === "thinking" && !audio.isPlaying() && !awaitingPlaybackEnd) {
+                queueNextTurn();
+            } else if (prevState === "listening" && callActive) {
+                teardownCallState();
+            }
         }
-    }
-
-    function resetAudioInputState() {
-        if (processorNode?.port) processorNode.port.postMessage({ type: "reset" });
-    }
-
-    function releaseMicrophone() {
-        if (processorNode) {
-            if (processorNode.port) processorNode.port.onmessage = null;
-            try { processorNode.disconnect(); } catch (_) { }
-            processorNode = null;
-        }
-        if (micSource) {
-            try { micSource.disconnect(); } catch (_) { }
-            micSource = null;
-        }
-        if (micStream) {
-            micStream.getTracks().forEach((t) => t.stop());
-            micStream = null;
-        }
-    }
-
-    function playPcm(arrayBuf) {
-        if (!audioCtx || discarding || !arrayBuf || arrayBuf.byteLength < 2) return;
-        const i16 = new Int16Array(arrayBuf);
-        const audioBuf = audioCtx.createBuffer(1, i16.length, ttsSampleRate);
-        const channelData = audioBuf.getChannelData(0);
-        for (let i = 0; i < i16.length; i++) channelData[i] = i16[i] / 32768;
-
-        const source = audioCtx.createBufferSource();
-        source.buffer = audioBuf;
-        source.connect(ttsStreamDest || audioCtx.destination);
-
-        const now = audioCtx.currentTime;
-        if (playHead < now + 0.05) playHead = now + 0.08;
-        source.start(playHead);
-        playHead += audioBuf.duration;
-        playingSources.add(source);
-
-        source.onended = () => {
-            playingSources.delete(source);
-            refreshState();
-        };
         refreshState();
     }
 
-    function stopPlayback() {
-        clearAutoListenTimers();
-        pendingChunkMeta = null;
-        for (const src of playingSources) {
-            try { src.stop(); } catch (_) { }
+    function handleBargeIn(preRollPcm, metrics) {
+        const canInterrupt = callActive
+            && isWsOpen()
+            && !bargeInPending
+            && !turnStartPending
+            && (serverState === "thinking" || serverState === "speaking" || audio.isPlaying() || Boolean(autoListenTimer));
+        if (!canInterrupt) {
+            if (callActive) {
+                if (turnStartPending) audio.setMode("idle");
+                else audio.setMode(recording ? "streaming" : "barge_in", {
+                    botSpeaking: serverState === "speaking" || audio.isPlaying(),
+                    keepPreRoll: false,
+                });
+            }
+            return;
         }
-        playingSources.clear();
-        playHead = 0;
-        discarding = true;
+
+        const targetTurnId = currentTurnId;
+        audio.cancelFlush();
+        discardedTurnId = targetTurnId;
+        interruptedTurnId = targetTurnId;
+        currentTurnId = null;
+        bargeInPending = true;
+        recording = true;
+
+        stopPlayback();
+        setPlaceholder(youBox, "Đang nghe...");
         refreshState();
+
+        log(`Phát hiện Barge-in (turn=${targetTurnId || "none"}, metrics=${JSON.stringify(metrics || {})})`);
+        sendJson({ type: "turn.interrupt", turn_id: targetTurnId });
+        if (isWsOpen() && preRollPcm && preRollPcm.byteLength >= 2) {
+            const evenLen = preRollPcm.byteLength - (preRollPcm.byteLength % 2);
+            for (let offset = 0; offset < evenLen; offset += PCM_FRAME_BYTES) {
+                ws.send(preRollPcm.slice(offset, Math.min(offset + PCM_FRAME_BYTES, evenLen)));
+            }
+        }
     }
 
-    function isPlaying() { return playingSources.size > 0; }
-    function isBotBusy() { return serverState === "thinking" || serverState === "speaking" || isPlaying(); }
-
-    function setCallButtons(inCall) {
-        buttonsRow?.classList.toggle("in-call", inCall);
-    }
-
-    function refreshState() {
-        btnFinish.disabled = (serverState !== "listening");
-        if (!isWsOpen()) { stateEl.textContent = "Mất kết nối"; return; }
-        if (isPlaying() || serverState === "speaking") { stateEl.textContent = STATE_LABELS.speaking; return; }
-        if (serverState === "thinking") { stateEl.textContent = STATE_LABELS.thinking; return; }
-        if (recording || serverState === "listening") { stateEl.textContent = STATE_LABELS.listening; return; }
-        if (serverState === "idle" && callActive) { stateEl.textContent = "Chờ nghe tiếp..."; return; }
-        stateEl.textContent = STATE_LABELS[serverState] || serverState;
-    }
-
-    function clearAutoListenTimers() {
-        if (waitAudioEndTimer) { clearInterval(waitAudioEndTimer); waitAudioEndTimer = null; }
+    function clearAutoListen() {
+        awaitingPlaybackEnd = false;
         if (autoListenTimer) { clearTimeout(autoListenTimer); autoListenTimer = null; }
     }
 
-    function queueNextTurn() {
-        if (autoListenTimer || !callActive || recording) return;
+    function stopPlayback() {
+        clearAutoListen();
+        pendingChunkMeta = null;
+        playbackBlocked = true;
+        audio.stopPlayback();
+    }
+
+    function queueNextTurn(sendPlaybackDone = false) {
+        awaitingPlaybackEnd = false;
+        if (sendPlaybackDone && isWsOpen() && currentTurnId && !bargeInPending) {
+            sendJson({ type: "playback.done", turn_id: currentTurnId });
+        }
+        if (autoListenTimer || !callActive || recording || bargeInPending) return;
+        audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: true });
         autoListenTimer = setTimeout(() => {
             autoListenTimer = null;
-            if (callActive && !recording && (serverState === "idle" || serverState === "speaking")) {
+            if (callActive && !recording && !bargeInPending && (serverState === "idle" || serverState === "speaking")) {
                 startListeningTurn();
             }
         }, 600);
     }
 
-    function scheduleAutoListen() {
-        recording = false;
-        resetAudioInputState();
-        clearAutoListenTimers();
-        waitAudioEndTimer = setInterval(() => {
-            if (!isPlaying()) {
-                clearInterval(waitAudioEndTimer);
-                waitAudioEndTimer = null;
-                if (isWsOpen() && currentTurnId) {
-                    sendJson({ type: "playback.done", turn_id: currentTurnId });
-                }
-                queueNextTurn();
-            }
-        }, 100);
+    function refreshState() {
+        btnFinish.disabled = !recording || bargeInPending || !currentTurnId;
+        if (!isWsOpen()) { stateEl.textContent = "Mất kết nối"; return; }
+        if (bargeInPending) { stateEl.textContent = STATE_LABELS.listening; return; }
+        if (audio.isPlaying() || serverState === "speaking") { stateEl.textContent = STATE_LABELS.speaking; return; }
+        if (serverState === "idle" && callActive) { stateEl.textContent = "Chờ nghe tiếp..."; return; }
+        stateEl.textContent = STATE_LABELS[serverState] || serverState;
     }
 
     function teardownCallState() {
-        onWorkletFlushed = null;
         callActive = false;
         recording = false;
+        bargeInPending = false;
+        turnStartPending = false;
+        audio.releaseMic();
         stopPlayback();
-        releaseMicrophone();
-        setCallButtons(false);
+        buttonsRow?.classList.remove("in-call");
     }
 
     function startListeningTurn() {
+        clearAutoListen();
+        audio.cancelFlush();
+        discardedTurnId = currentTurnId;
         currentTurnId = null;
-        resetAudioInputState();
+        interruptedTurnId = null;
+        bargeInPending = false;
+        turnStartPending = true;
+        audio.setMode("idle");
         sendJson({ type: "turn.start" });
-        setCallButtons(true);
+        buttonsRow?.classList.add("in-call");
         refreshState();
     }
 
-    function stopTalking() {
-        if (!recording) return;
-        recording = false;
-        refreshState();
-
-        if (processorNode?.port) {
-            let sent = false;
-            let fallbackTimer = null;
-            const finishTurn = () => {
-                if (sent) return;
-                sent = true;
-                if (fallbackTimer) clearTimeout(fallbackTimer);
-                onWorkletFlushed = null;
-                resetAudioInputState();
-                sendJson({ type: "turn.finish", turn_id: currentTurnId });
-            };
-            onWorkletFlushed = finishTurn;
-            processorNode.port.postMessage({ type: "flush" });
-            fallbackTimer = setTimeout(finishTurn, 500);
-        } else {
-            resetAudioInputState();
-            sendJson({ type: "turn.finish", turn_id: currentTurnId });
-        }
-    }
-
-    // Gán sự kiện điều khiển
     btnTalk.onclick = async () => {
         if (!isWsOpen()) return setErr("Chưa kết nối được máy chủ. Bấm Hội thoại mới.");
         btnTalk.disabled = true;
         try {
-            await ensureAudio();
+            await audio.ensureReady();
         } catch (e) {
             return setErr("Không thể truy cập microphone: " + e.message);
         } finally {
             btnTalk.disabled = false;
+        }
+        if (!isWsOpen()) {
+            audio.releaseMic();
+            return setErr("Mất kết nối với máy chủ.");
         }
         setErr("");
         setPlaceholder(youBox, "Đang nghe...");
@@ -575,10 +412,24 @@ registerProcessor('mic-processor', MicProcessor);
         startListeningTurn();
     };
 
-    btnFinish.onclick = stopTalking;
+    btnFinish.onclick = () => {
+        if (!recording || bargeInPending || !currentTurnId) return;
+        const turnToFinish = currentTurnId;
+        recording = false;
+        refreshState();
+        audio.flush(() => {
+            if (!callActive || currentTurnId !== turnToFinish || serverState !== "listening") return;
+            audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: false });
+            sendJson({ type: "turn.finish", turn_id: turnToFinish });
+        });
+    };
     btnStop.onclick = () => {
+        const cancelTurnId = currentTurnId;
+        discardedTurnId = cancelTurnId;
+        currentTurnId = null;
+        interruptedTurnId = null;
         teardownCallState();
-        sendJson({ type: "session.cancel", turn_id: currentTurnId });
+        sendJson({ type: "session.cancel", turn_id: cancelTurnId });
     };
     btnReset.onclick = () => {
         teardownCallState();
@@ -588,9 +439,6 @@ registerProcessor('mic-processor', MicProcessor);
         connect();
     };
 
-    window.addEventListener("pagehide", () => {
-        aecPcs.forEach((pc) => { try { pc.close(); } catch (_) { } });
-        aecPcs = [];
-    });
+    window.addEventListener("pagehide", () => audio.close());
     connect();
 })();

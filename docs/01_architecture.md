@@ -1,38 +1,37 @@
-# 01 -- Thiết kế kiến trúc Voicebot MVP
+# 01 -- Thiết kế kiến trúc Voicebot
 
-**Phiên bản:** 1.0
+**Phiên bản:** 2.0
 
 ## 1. Mục tiêu
 
-Xây dựng Voicebot độc lập với chatbot hiện tại. Người dùng có thể nói
-qua microphone, hệ thống nhận dạng tiếng Việt thời gian thực, gửi nội dung sang LLM và
-phát câu trả lời bằng giọng nói trực tiếp. Hệ thống tích hợp cơ chế phát hiện ngắt lượt
-tự động (Silero VAD + Smart Turn v3.2 ONNX) và hỗ trợ hủy lượt thoại tức thì (`session.cancel`).
+Xây dựng hệ thống Voicebot tiếng Việt thời gian thực độ trễ thấp, tách bạch hoàn toàn giữa backend API/WebSocket và frontend tĩnh. Người dùng nói qua microphone, hệ thống nhận dạng giọng nói streaming (STT), gọi LLM sinh câu trả lời và phát giọng nói streaming (TTS) song song, đồng thời hỗ trợ:
 
-Kiến trúc phải cho phép thay thế từng nhà cung cấp STT/LLM/TTS mà không
-phải viết lại toàn bộ luồng hội thoại.
+- **Tự động phát hiện kết thúc lượt nói (End-of-Turn):** Silero VAD (phía STT) kết hợp **Smart Turn v3.2 ONNX** cục bộ và timeout im lặng dự phòng.
+- **Ngắt lời tự nhiên (Barge-in):** Phát hiện người dùng bắt đầu nói (Speech Onset) ngay tại frontend AudioWorklet kèm bộ đệm vòng pre-roll 400 ms, dừng loa tức thì và hủy tác vụ LLM/TTS phía backend.
+- **Dễ thay thế nhà cung cấp:** Mọi tích hợp STT, LLM, TTS, Smart Turn đều gói gọn trong `backend/services.py` để thay đổi mà không phải viết lại luồng hội thoại trong `backend/voice.py`.
 
-## 2. Sơ đồ kiến trúc
+## 2. Sơ đồ kiến trúc tổng quan
 
-``` mermaid
+```mermaid
 flowchart TB
-    FE["Frontend Demo\nindex.html / style.css / app.js"]
-    GW["main.py\nFastAPI + WebSocket Gateway"]
-    ORCH["voice.py\nSession / Turn Orchestrator"]
-    NLP["text_processing.py\nTTSStreamer & TTS Normalizer"]
-    ADAPTER["services.py\nSTT / LLM / TTS / Smart Turn adapters"]
-    CFG["config.py\nSettings"]
-    STT["Qwen3-ASR WebSocket\nSilero VAD tích hợp"]
-    LLM["Qwen 27B Chat Completions"]
-    TTS["ZeroTTS HTTP Chunked Streaming"]
-    TURN["Smart Turn v3.2"]
+    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js / mic-processor.js"]
+    GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /ws/voice)"]
+    ORCH["backend/voice.py\nVoiceSession, State Machine & Turn/Barge-in Orchestrator"]
+    NLP["backend/text_processing.py\nFiller Filter, Markdown Cleaner, TTS Normalizer & TTSStreamer"]
+    ADAPTER["backend/services.py\nSTTClient, llm_stream, tts_stream, SmartTurnDetector"]
+    CFG["backend/config.py\nSettings (pydantic-settings) + prompt.txt"]
+    STT["Qwen3-ASR WebSocket\n(Silero VAD tích hợp)"]
+    LLM["Qwen 27B Chat Completions\n(HTTP SSE)"]
+    TTS["Zero-TTS\n(HTTP WAV/PCM Stream)"]
+    TURN["Smart Turn v3.2 ONNX\n(Local CPU Inference)"]
 
-    FE <-->|"WebSocket: JSON + binary audio"| GW
-    GW <-->|"events / audio frames"| ORCH
-    ORCH <-->|"clean & segment text"| NLP
-    ORCH <-->|"service interfaces"| ADAPTER
+    FE <-->|"WebSocket: JSON events + Binary PCM"| GW
+    GW <-->|"handle_event / handle_audio_frame"| ORCH
+    ORCH <-->|"is_filler / TTSStreamer / normalize_tts"| NLP
+    ORCH <-->|"service adapters"| ADAPTER
     CFG --> GW
     CFG --> ORCH
+    CFG --> NLP
     CFG --> ADAPTER
     ADAPTER <--> STT
     ADAPTER <--> LLM
@@ -40,152 +39,112 @@ flowchart TB
     ADAPTER <--> TURN
 ```
 
-## 2.1 Luồng xử lý chi tiết (Event Flow & Audio Bytes Flow)
+## 2.1 Luồng xử lý chi tiết (Control Plane & Data Plane)
 
-Hệ thống phân tách thành hai luồng dữ liệu độc lập qua kết nối WebSocket: **Luồng sự kiện JSON (Control Plane)** và **Luồng dữ liệu byte âm thanh (Data Plane)**.
+Hệ thống tách rõ hai luồng trên cùng một kết nối WebSocket `/ws/voice`: **Control Plane (JSON)** và **Data Plane (Binary PCM)**.
 
-### A. Luồng nhận sự kiện JSON (Control Plane)
-Điều phối trạng thái phiên thoại và kiểm soát vòng đời lượt thoại (`session.start`, `turn.start`, `turn.finish`, `playback.done`, `session.cancel`).
+### A. Control Plane (Sự kiện JSON từ Client)
 
-``` mermaid
+```mermaid
 flowchart TD
-    Client["Client / Frontend (app.js)"] -- "Gửi JSON qua WebSocket" --> WS["_handle_ws_message (main.py)"]
-    WS -- "json.loads(text)" --> HandleEvent["session.handle_event(payload) (voice.py)"]
+    Client["Frontend (app.js)"] -- "JSON control event" --> WS["_handle_ws_message (main.py)"]
+    WS -- "json.loads(text)" --> HandleEvent["VoiceSession.handle_event() (voice.py)"]
 
     HandleEvent --> Switch{"Loại sự kiện (type)?"}
 
-    %% session.start
-    Switch -- "session.start" --> SStart["Khởi tạo phiên"]
-    SStart --> EmitReady["emit_event('session.ready')\nset_state(IDLE)"]
+    Switch -- "turn.start" --> StartTurn["start_turn() -> _open_listening_turn()"]
+    StartTurn --> ST1["Tạo TurnState mới (stt_connecting=True)\nHủy task & đóng turn cũ"]
+    ST1 --> ST2["set_state(LISTENING) ngay\nspawn _connect_stt() mở STT nền + _flush_stt_queue()"]
 
-    %% turn.start
-    Switch -- "turn.start" --> StartTurn["start_turn()"]
-    StartTurn --> ST1["1. Sinh turn_id mới\n2. Dọn turn cũ"]
-    ST1 --> ST2["3. STTClient.connect()\n4. Bật ngầm _forward_stt"]
-    ST2 --> ST3["5. set_state(LISTENING)\n(Sẵn sàng nhận tiếng nói)"]
+    Switch -- "turn.interrupt" --> Interrupt["interrupt_turn(turn_id)"]
+    Interrupt --> IT1["Thay TurnState mới (stt_connecting=True)\nChỉ hủy response_tasks (LLM/TTS/fallback)"]
+    IT1 --> IT2["Đóng turn cũ, emit playback.stop\nset_state(LISTENING) -> _connect_stt()"]
 
-    %% turn.finish
-    Switch -- "turn.finish" --> FinishTurn["finish_turn()"]
-    FinishTurn --> FT1["set_state(THINKING)\n(Khóa mic, bắt đầu xử lý AI)"]
-    FT1 --> FT2["_spawn_task(_process_turn)\n(Chuyển sang luồng LLM -> TTS)"]
+    Switch -- "turn.finish" --> FinishTurn["finish_turn(turn_id, require_turn_id=True)"]
+    FinishTurn --> FT1["Hủy stt_connect_task nếu đang bắt tay\nchuyển quyền sở hữu stt_client -> set_state(THINKING)"]
+    FT1 --> FT2["_spawn_task(_process_turn, response=True)"]
 
-    %% playback.done
-    Switch -- "playback.done" --> PlaybackDone["Loa Client đã phát xong"]
-    PlaybackDone --> SetIdle["set_state(IDLE)\n(Mở đường cho lượt nói tiếp theo)"]
+    Switch -- "playback.done" --> PlaybackDone["Khớp turn_id & state == SPEAKING"]
+    PlaybackDone --> SetIdle["set_state(IDLE)"]
 
-    %% session.cancel
-    Switch -- "session.cancel" --> Cancel["cancel_turn()"]
-    Cancel --> Can1["Hủy mọi task, đóng STT\nemit_event('playback.stop')\nset_state(IDLE)"]
+    Switch -- "session.cancel" --> Cancel["cancel_turn(turn_id)"]
+    Cancel --> Can1["Đóng turn & cancel_tasks()\nemit playback.stop -> set_state(IDLE, force=True)"]
 ```
 
-### B. Luồng nhận byte âm thanh từ Micro (Data Plane)
-Hàm `handle_audio_frame` tiếp nhận frame âm thanh thô (PCM 16kHz Mono) từ micro gửi lên, chỉ làm đúng 3 việc:
-1. Lưu vào kho đệm trượt `turn_audio_buffer` (tối đa ~8s).
-2. Chuyển tiếp ngay sang STT Server (Qwen3-ASR) qua WebSocket nội bộ.
-3. Kiểm tra đồng hồ đếm ngược im lặng dự phòng (5.0s).
+### B. Data Plane (Binary PCM 16 kHz từ Micro)
 
-``` mermaid
+`VoiceSession.handle_audio_frame(pcm_data)` chỉ nhận frame khi `state == LISTENING` và kiểm tra độ dài byte chẵn (`INVALID_AUDIO_FORMAT` nếu lẻ):
+
+```mermaid
 flowchart TD
-    Micro["Micro Client (app.js)"] -- "Gửi Binary PCM 16kHz" --> WS["_handle_ws_message (main.py)"]
+    Micro["MicProcessor (mic-processor.js)"] -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
     WS -- "message['bytes']" --> AudioFrame["handle_audio_frame(pcm_data) (voice.py)"]
 
-    AudioFrame --> Check{"Kiểm tra điều kiện:\n- Byte có chẵn không?\n- State có phải LISTENING?"}
-    Check -- "Sai" --> Drop["Bỏ qua frame âm thanh này"]
-    Check -- "Đúng" --> Action["Thực hiện 3 tác vụ song song:"]
+    AudioFrame --> Check{"State == LISTENING\nvà byte chẵn?"}
+    Check -- "Sai (ngoài LISTENING)" --> Drop["Bỏ qua"]
+    Check -- "Byte lẻ" --> Fail[" _fail_turn('INVALID_AUDIO_FORMAT')"]
+    Check -- "Đúng" --> BufST["1. buffer_audio(pcm_data)\n(đệm vòng tối đa ~8s cho Smart Turn)"]
 
-    %% Tác vụ 1
-    Action --> Task1["1. buffer_audio(pcm_data)\n(Lưu tích lũy vào kho turn_audio_buffer)"]
+    BufST --> Connecting{"turn.stt_connecting?"}
+    Connecting -- "Có (sau barge-in)" --> Pending["buffer_pending_stt(pcm_data)\n(đệm FIFO chờ STT sẵn sàng)"]
+    Connecting -- "Không" --> SendSTT["2. stt_client.send_audio(pcm_data)"]
 
-    %% Tác vụ 2
-    Action --> Task2["2. stt_client.send_audio(pcm_data)\n(Bắn thẳng byte sang STT Server)"]
-
-    %% Tác vụ 3
-    Action --> Task3["3. is_silence_timeout()?\n(Nếu im lặng >= 5.0s)"]
-    Task3 -- "Đúng" --> FinishFallback["finish_turn()\n(Kích hoạt dừng nghe dự phòng)"]
+    SendSTT --> Timeout{"3. is_silence_timeout()?"}
+    Timeout -- "Không có speech >= 12s" --> CancelIdle["cancel_turn() -> IDLE"]
+    Timeout -- "Đã ngừng nói >= fallback" --> FinishFallback["finish_turn() -> THINKING"]
 ```
 
-### C. Luồng nhận sự kiện JSON từ STT Server (STT & VAD Event Flow)
-Sau khi STT Server nhận được âm thanh từ Luồng B, mô hình AI bên trong STT Server sẽ phân tích và trả về các gói tin JSON qua kết nối WebSocket nội bộ. **Chính tại đây mới là nơi nhận sự kiện VAD (`speech_ended`) để kích hoạt Smart Turn:**
+### C. Sự kiện từ STT Server (Partial, Silero VAD & Smart Turn)
 
-``` mermaid
+```mermaid
 flowchart TD
-    STTServer["STT Server (Qwen3-ASR + Silero VAD)"] -- "Gửi gói tin JSON" --> RecvLoop["_recv_loop() (services.py)"]
-    RecvLoop --> Queue["stt_client.event_queue"]
+    STTServer["Qwen3-ASR + Silero VAD"] -- "JSON" --> RecvLoop["STTClient._recv_loop() (services.py)"]
+    RecvLoop --> Queue["event_queue"]
     Queue --> Forward["_forward_stt() (voice.py)"]
 
-    Forward --> EventType{"Loại sự kiện STT?"}
-
-    %% partial
-    EventType -- "type == 'partial'" --> Partial["emit_event('transcript.partial')\n(Hiển thị chữ đang nói lên màn hình Client)"]
-
-    %% vad
-    EventType -- "type == 'vad'" --> HandleVAD["_handle_vad(turn_id, state)"]
-    HandleVAD --> VADState{"state là gì?"}
-
-    VADState -- "'speech_started'\n(Đang nói)" --> CancelST["Hủy smart_turn_task đang chờ (nếu có)\nĐánh dấu is_vad_speaking = True"]
-
-    VADState -- "'speech_ended'\n(Vừa ngừng nói)" --> TriggerST["_run_smart_turn()"]
-    TriggerST --> PullAudio["get_audio()\n(Rút toàn bộ audio đã tích lũy ở Kho Luồng B)"]
-    PullAudio --> STModel["smart_turn_detector.predict(audio)"]
-    STModel -- "prob >= 0.70\n(AI tự tin dứt câu)" --> FinishSmartTurn["finish_turn()\n(Chuyển sang trả lời)"]
-    STModel -- "prob < 0.70\n(Ngập ngừng)" --> WaitMore["Tiếp tục giữ LISTENING để nghe tiếp"]
-
-    %% error
-    EventType -- "type == 'error'" --> STTErr["Báo lỗi session.error\nChuyển state -> ERROR"]
+    Forward --> EventType{"type?"}
+    EventType -- "partial" --> Partial["Cập nhật last_partial_text\nhủy no_speech_task -> emit transcript.partial"]
+    EventType -- "vad: speech_started" --> VadStart["is_vad_speaking=True, has_speech=True\nhủy no_speech_task & smart_turn_task"]
+    EventType -- "vad: speech_ended" --> VadEnd["is_vad_speaking=False\nspawn _run_smart_turn()"]
+    VadEnd --> STLoop["Kiểm tra theo lịch 0.3s, +0.7s, +1.0s\nsmart_turn_detector.predict(turn.get_audio())"]
+    STLoop -- "prob >= 0.70" --> FinishST["finish_turn()"]
+    STLoop -- "prob < 0.70" --> KeepListening["Tiếp tục nghe / chờ fallback"]
+    EventType -- "error" --> STTErr["_fail_turn() -> session.error + ERROR"]
 ```
 
-### D. Điểm hội tụ chuyển giao: Pipeline Trả lời (LLM → TTS)
-Khi lượt nghe kết thúc (`finish_turn`), toàn bộ câu nói được chốt và kích hoạt đường ống xử lý song song Producer - Consumer:
+### D. Pipeline trả lời song song (LLM → TTS)
 
-``` mermaid
+```mermaid
 flowchart TD
-    FT["finish_turn()"] --> PT["_process_turn(turn_id)"]
-    PT --> STTFinish["1. stt.finish() chốt final_text\n2. emit_event('transcript.final')"]
-    STTFinish --> TG["3. _run_pipeline(turn_id, final_text)"]
+    FT["finish_turn()"] --> PT["_process_turn()"]
+    PT --> Resolve["_finish_stt() -> emit transcript.final"]
+    Resolve --> Filter{"Rỗng hoặc is_filler?"}
+    Filter -- "Có" --> Prompt["_speak_prompt() (bỏ qua LLM)"]
+    Filter -- "Không" --> TG["_run_pipeline() (asyncio.TaskGroup fail-fast)"]
 
-    subgraph Pipeline["Đường ống Producer - Consumer song song (TaskGroup)"]
-        TG --> Q["asyncio.Queue (maxsize=8)"]
-        TG --> Producer["Producer: _produce_llm()"]
-        TG --> Consumer["Consumer: _stream_tts()"]
-
-        Producer -- "1. LLM Stream sinh text\n2. TTSStreamer tách câu &\nchuẩn hóa SĐT, ngày tháng" --> Q
-        Q -- "3. Rút câu hoàn chỉnh (sentence)" --> Consumer
-        Consumer -- "4. tts_stream(sentence)\n(Gọt WAV header & căn chẵn 16-bit)" --> EmitChunk["emit_audio_chunk()"]
+    subgraph Pipeline["Producer - Consumer (asyncio.Queue maxsize=8)"]
+        TG --> Producer["_produce_llm()\nllm_stream() -> assistant.text.delta\nTTSStreamer -> queue"]
+        TG --> Consumer["_stream_tts()\nqueue -> tts_stream() -> emit_audio_chunk()"]
+        Producer --> Consumer
     end
 
-    EmitChunk --> Play["Trình duyệt Client nhận PCM chunk\nAudioContext phát ra loa ngay lập tức"]
+    Consumer --> Play["Frontend (audio.js): playPcm() lập lịch AudioBufferSourceNode"]
 ```
 
 ## 3. Ranh giới trách nhiệm
 
-### 3.1 `main.py` -- Gateway
+### 3.1 `backend/main.py` -- FastAPI & WebSocket Gateway
+- **Chịu trách nhiệm:** Khởi tạo FastAPI và `lifespan` (nạp Smart Turn ONNX khi khởi động, tắt `ThreadPoolExecutor` và `httpx.AsyncClient` khi đóng), cung cấp `/health` và `/ws/voice`, giải mã JSON/binary cơ bản và định tuyến vào `VoiceSession`, đảm bảo gọi `session.close()` khi disconnect.
+- **Không chịu trách nhiệm:** Không serve static frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
 
-**Chịu trách nhiệm** - Khởi tạo ứng dụng FastAPI. - Cung cấp endpoint
-WebSocket nội bộ, ví dụ `/ws/voice`. - Nhận JSON control events và
-binary audio từ frontend. - Chuyển event/audio vào đối tượng điều phối
-phiên trong `voice.py`. - Gửi event và audio về frontend. - Xử lý
-disconnect và yêu cầu đóng session.
+### 3.2 `backend/voice.py` -- Voice Session & Turn Orchestrator
+- **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối STT → Smart Turn → LLM → TTS, xử lý Barge-in (`interrupt_turn`) và bộ đệm FIFO chờ STT, tách riêng `response_tasks` khỏi `active_tasks` để hủy đúng tác vụ phản hồi, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
+- **Không chịu trách nhiệm:** Không tự xử lý chi tiết HTTP/WebSocket transport của provider bên ngoài, không xử lý audio/UI trình duyệt.
 
-**Không chịu trách nhiệm** - Gọi trực tiếp API STT/LLM/TTS. - Quyết định
-thời điểm kết thúc lượt nói. - Quản lý lịch sử hội thoại hoặc prompt.
+### 3.3 `backend/services.py` -- Service Adapters
+Đóng gói giao tiếp với các dịch vụ AI bên ngoài và suy luận ONNX cục bộ:
 
-### 3.2 `voice.py` -- Orchestrator
-
-**Chịu trách nhiệm** - Tạo, quản lý và đóng session. - Duy trì state và
-history trong RAM. - Điều phối STT → LLM → TTS. - Kết hợp VAD event từ STT
-với Smart Turn v3.2 để tự động phát hiện dứt câu. - Quản lý hủy lượt thoại
-(`session.cancel`) và dọn dẹp tác vụ an toàn. - Kiểm tra `session_id`/`turn_id` để
-loại bỏ kết quả cũ.
-
-**Không chịu trách nhiệm** - Tự xây dựng HTTP request cụ thể cho từng
-nhà cung cấp. - Parse giao thức SSE/TTS transport ở mức thấp. - Xử lý
-giao diện hoặc phát audio trên trình duyệt.
-
-### 3.3 `services.py` -- Service adapters
-
-Đóng gói giao tiếp bên ngoài với các dịch vụ AI. Các interface chính:
-
-``` python
+```python
 class STTClient:
     @classmethod
     async def connect(cls, session_id: str, turn_id: str) -> STTClient: ...
@@ -194,114 +153,75 @@ class STTClient:
     async def finish(self, timeout: float | None = None) -> str: ...
     async def close(self) -> None: ...
 
-async def llm_stream(messages: list[dict[str, str]], timeout: float | None = None) -> AsyncIterator[str]: ...
+async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]: ...
 
-async def tts_stream(text: str, voice: str | None = None, timeout: float | None = None) -> AsyncIterator[bytes]: ...
+async def tts_stream(text: str) -> AsyncIterator[bytes]: ...
 
 class SmartTurnDetector:
     def load_model(self) -> None: ...
     @property
     def is_ready(self) -> bool: ...
-    async def predict(self, audio_bytes: bytes, sample_rate: int = 16000) -> float: ...
+    async def predict(self, audio_bytes: bytes) -> float: ...
     def shutdown(self) -> None: ...
 ```
 
-Adapter cần: - Quản lý kết nối, timeout và parse response. - Chuẩn hóa
-lỗi thành exception nội bộ có ý nghĩa. - Không giữ lịch sử hội thoại. -
-Không quyết định state của Voicebot.
+- Chuẩn hóa lỗi sang `ServiceError` (`STTError`, `LLMError`, `TTSError`).
+- Dùng chung 1 `httpx.AsyncClient` keep-alive pool cho LLM và TTS.
+- Không giữ lịch sử hội thoại và không quyết định trạng thái phiên.
 
-### 3.4 `config.py` -- Configuration
+### 3.4 `backend/config.py` -- Configuration
+- Dùng `pydantic-settings` (`BaseSettings`, `frozen=True`) đọc cấu hình từ biến môi trường / `.env` và tự động nạp `backend/prompt.txt` làm `llm_system_prompt` mặc định.
 
--   Đọc biến môi trường.
--   Kiểm tra cấu hình bắt buộc khi khởi động.
--   Cung cấp settings cho các file còn lại.
--   Không ghi secret vào log.
+### 3.5 `backend/text_processing.py` -- Text Processing & `TTSStreamer`
+- `is_filler()`: lọc từ đệm (*"ừm"*, *"ờm"*, *"à"*, *"hử"*...; không chặn câu xác nhận ngắn như *"ừ"*, *"ờ"*, *"hả"*).
+- `clean_md()`: làm sạch Markdown, link, URL, bảng biểu, gạch đầu dòng.
+- `normalize_tts()` & `split_tts()`: chuẩn hóa phát âm tiếng Việt (tên dịch vụ VNPost, ngày giờ, SĐT/tổng đài, tiền tệ, đơn vị đo, mã vận đơn) và cắt đoạn ≤ `tts_split_limit` (450 ký tự).
+- `TTSStreamer`: tách câu thời gian thực từ luồng token LLM, giới hạn tối đa 8 câu / 600 ký tự thoại.
 
-### 3.5 `text_processing.py` -- Text Processing & `TTSStreamer`
+### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
+- `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
+- `audio.js`: Đóng gói lớp Web Audio (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), giao tiếp với `AudioWorkletNode`, `flush`/`stopPlayback`/`playPcm`.
+- `app.js`: Kết nối WebSocket (`resolveWsUrl()`), điều phối DOM, nhận sự kiện từ `audio.js` để kích hoạt Barge-in tức thì và lọc các sự kiện thuộc `turn_id` cũ.
+- `mic-processor.js`: `AudioWorkletProcessor` chạy trên audio thread, resample 16 kHz PCM16LE, giám sát Speech Onset (ngưỡng nền thích ứng + dải thoại 300–3400 Hz + ZCR + tham chiếu TTS ở Input 1) và duy trì ring buffer pre-roll 400 ms.
 
--   Lọc từ đệm đơn thuần (`is_filler`) để tránh gọi LLM khi người dùng chỉ ngập ngừng (ừ, à, ờ...).
--   Làm sạch văn bản (`clean_md`): giữ text từ Markdown link, loại bỏ URL, ký hiệu inline (`*`, `_`, `` ` ``, `~`, `#`) và gạch đầu dòng.
--   Tách câu thời gian thực từ luồng LLM streaming (`TTSStreamer`) cho Zero-TTS kèm cơ chế capping an toàn tối đa 8 câu hoặc 600 ký tự.
--   Chuẩn hóa văn bản tiếng Việt sang ngữ điệu đọc tự nhiên cho TTS (`normalize_tts`: số điện thoại, tổng đài 1900/1800, ngày tháng `DD/MM/YYYY`, tiền tệ, số thập phân, đơn vị đo lường, từ công nghệ 5G/24h, mã vận đơn).
+## 4. Quản lý Session và Turn
 
-## 4. Quản lý session
+Mỗi kết nối WebSocket tương ứng một `VoiceSession` trong RAM:
 
-Một kết nối frontend tương ứng một Voice session trong MVP.
-
-Cấu trúc dữ liệu logic:
-
-``` python
+```python
 VoiceSession:
     session_id: str
     state: VoiceState
     history: list[dict[str, str]]
-    current_turn: TurnState | None  # cung cấp @property current_turn_id
+    current_turn: TurnState | None
     active_tasks: set[asyncio.Task[Any]]
+    response_tasks: set[asyncio.Task[Any]]
     closed: bool
 ```
 
-History gồm message theo chuẩn Chat Completions:
+| Định danh | Phạm vi | Vai trò |
+| :--- | :--- | :--- |
+| `session_id` | Một kết nối WebSocket | Gắn với lịch sử hội thoại và state machine |
+| `turn_id` | Một lượt hỏi/đáp | Nhận diện lượt đang hoạt động (`TurnState`) và lọc bỏ event/chunk cũ |
+| `request_id` | Một kết nối `STTClient` | Định danh request tới Qwen3-ASR (kèm hậu tố retry nếu thử lại) |
 
-``` python
-[
-    {"role": "user", "content": "Xin chào"},
-    {"role": "assistant", "content": "Chào bạn"}
-]
-```
+**Quy tắc lịch sử (`history`):**
+- Chỉ commit đồng thời cặp `user` + `assistant` khi LLM hoàn tất trọn vẹn (`_finalize_llm`) và lượt vẫn còn hợp lệ.
+- Không lưu `partial`, không lưu lượt bị ngắt bởi Barge-in/cancel/lỗi.
+- Giới hạn mặc định `VOICE_MAX_HISTORY_PAIRS = 8` cặp gần nhất (không tính `system` prompt).
 
-Quy tắc: - Chỉ lưu `transcript.final`, không lưu partial. - Chỉ lưu
-assistant response khi lượt LLM hoàn tất bình thường. - Khi assistant bị
-ngắt giữa chừng, không lưu phần trả lời chưa hoàn tất như một message
-hoàn chỉnh. - Khi session đóng, hủy task, đóng STT/HTTP stream và dọn session khỏi RAM.
-- MVP không đảm bảo giữ session nếu backend restart.
+## 5. State Machine
 
-`VOICE_MAX_HISTORY_PAIRS` giới hạn mặc định 8 cặp user/assistant gần nhất
-(không tính system prompt). Nếu cần giới hạn theo token, bổ sung cơ chế
-cắt theo token ở giai đoạn tối ưu.
+Các trạng thái công khai của `VoiceState`:
+- `idle`: rảnh, chưa thu âm/xử lý.
+- `listening`: đang thu âm và đẩy PCM sang STT (hoặc đang đệm FIFO chờ STT bắt tay sau Barge-in).
+- `thinking`: đã chốt lượt nghe, đang chờ `stt.finish()` và sinh câu trả lời từ LLM.
+- `speaking`: đang stream và phát audio TTS.
+- `error`: gặp lỗi cần hiển thị (khóa trạng thái cho đến khi `start_turn` / `cancel_turn` với `force=True`).
 
-## 5. Session, turn và request
+Backend là nguồn chân lý duy nhất cho `VoiceState`; frontend cập nhật UI theo sự kiện `voice.state` (chỉ cắt loa cục bộ tức thì khi phát hiện Barge-in rồi chờ backend xác nhận `turn_id` mới ở trạng thái `listening`).
 
-  ID             Phạm vi                   Ý nghĩa
-  -------------- ------------------------- -------------------------------------
-  `session_id`   Một phiên kết nối Voice   Gắn history và trạng thái
-  `turn_id`      Một lượt hỏi/đáp          Phân biệt lượt hiện tại với lượt cũ
-  `request_id`   Một request STT           Đối chiếu message STT
+## 6. Định dạng âm thanh nội bộ
 
-Không dùng một ID thay cho cả ba.
-
-## 6. State machine
-
-Các state công khai:
-
--   `idle`: chưa thu âm/chưa xử lý.
--   `listening`: đang nhận audio từ người dùng.
--   `thinking`: đang chờ hoặc nhận LLM response.
--   `speaking`: đang tạo/phát audio TTS.
--   `error`: lỗi cần hiển thị.
-
-State phải được chuyển đổi tập trung trong `voice.py`, không để frontend
-tự suy đoán trạng thái backend.
-
-## 7. Định dạng âm thanh nội bộ
-
-Đầu vào STT theo tài liệu: - PCM signed 16-bit little-endian. - Mono. -
-16,000 Hz. - Binary frames, không Base64.
-
-Đầu ra TTS: - `/tts/stream` trả luồng WAV (RIFF/WAVE, 48 kHz, PCM 16-bit
-mono). - Adapter `services.tts_stream` duyệt chunk động qua
-`_wav_data_offset` để bóc header WAV ở gói đầu (hỗ trợ cả extended
-header) và căn chẵn bội số 2 byte bằng `_process_tts_chunk` trước khi
-stream raw PCM16LE về frontend.
-
-Frontend nên thu bằng AudioWorklet và chuyển sample rate về 16 kHz mono
-PCM16LE. Không giả định sample rate microphone luôn là 16 kHz.
-
-## 8. Nguyên tắc tích hợp chatbot sau này
-
-Voice module không nên phụ thuộc vào database hoặc framework backend
-chatbot hiện tại. Khi tích hợp: - Thay hoặc bổ sung adapter gửi
-`messages` tới chatbot backend. - Ánh xạ `session_id` Voice sang
-conversation ID của chatbot. - Chuyển history sang cơ chế quản lý hội
-thoại chung. - Giữ nguyên giao thức audio và frontend nếu phù hợp.
-
-Không triển khai phần tích hợp này trong MVP.
+- **Đầu vào STT:** Binary PCM signed 16-bit little-endian (`pcm_s16le`), mono, `16,000 Hz`, khung 100 ms (`3200` bytes), độ dài luôn chẵn byte.
+- **Đầu ra TTS:** Zero-TTS trả stream WAV (thường `48,000 Hz`, `pcm_s16le`, mono). `services.tts_stream` tự động bóc RIFF/WAVE header, đọc `sample_rate` thực tế từ chunk `fmt ` qua `_parse_wav_header()` và căn chẵn bội số 2 byte qua `_process_tts_chunk()` trước khi gửi raw PCM về frontend.

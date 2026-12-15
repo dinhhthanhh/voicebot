@@ -52,10 +52,12 @@ def test_config_defaults():
 # 2. Tests cho Text Processing & NLP (text_processing.py)
 # ---------------------------------------------------------------------------
 def test_is_filler():
-    assert is_filler("ừ") is True
-    assert is_filler("ừm ờ à") is True
+    assert is_filler("ừm ờm à") is True
     assert is_filler("à mà") is True
     assert is_filler("") is True
+    assert is_filler("ừ") is False
+    assert is_filler("ờ") is False
+    assert is_filler("hả") is False
     assert is_filler("chào bạn tôi cần gửi hàng") is False
 
 
@@ -143,19 +145,21 @@ def test_tts_chunk_processing():
     pcm_payload = b"\x01\x02\x03\x04"
     raw_chunk = fake_wav_header + pcm_payload
 
-    data, parsed, leftover = services._process_tts_chunk(
+    data, parsed, leftover, sr = services._process_tts_chunk(
         raw_chunk, header_parsed=False, header_buf=bytearray(), leftover=b""
     )
     assert parsed is True
     assert data == pcm_payload
     assert leftover == b""
+    assert sr == 48000
 
     odd_chunk = b"\x01\x02\x03"
-    data2, parsed2, leftover2 = services._process_tts_chunk(
+    data2, parsed2, leftover2, sr2 = services._process_tts_chunk(
         odd_chunk, header_parsed=True, header_buf=bytearray(), leftover=b""
     )
     assert data2 == b"\x01\x02"
     assert leftover2 == b"\x03"
+    assert sr2 is None
 
 
 def test_parse_sse_delta():
@@ -239,16 +243,18 @@ def test_tech_terms_tts():
 
 def test_wav_chunk_advanced():
     buf = bytearray()
-    d1, p1, l1 = services._process_tts_chunk(b"RI", False, buf, b"")
+    d1, p1, l1, sr1 = services._process_tts_chunk(b"RI", False, buf, b"")
     assert d1 == b""
     assert p1 is False
+    assert sr1 is None
 
     rest_hdr = _make_wav_header(extra_chunks=b"JUNK\x04\x00\x00\x001234")[2:]
     payload = b"\xaa\xbb\xcc\xdd"
-    d2, p2, l2 = services._process_tts_chunk(rest_hdr + payload, p1, buf, l1)
+    d2, p2, l2, sr2 = services._process_tts_chunk(rest_hdr + payload, p1, buf, l1)
     assert p2 is True
     assert d2 == payload
     assert l2 == b""
+    assert sr2 == 48000
 
 
 @pytest.mark.anyio
@@ -483,12 +489,13 @@ def test_wav_chunk_extended_header_over_4096():
     payload = b"\xde\xad\xbe\xef"
 
     buf = bytearray()
-    data, parsed, leftover = services._process_tts_chunk(
+    data, parsed, leftover, sr = services._process_tts_chunk(
         fake_header + payload, header_parsed=False, header_buf=buf, leftover=b""
     )
     assert parsed is True
     assert data == payload
     assert leftover == b""
+    assert sr == 48000
 
 
 def test_smart_turn_logs_warning_on_exception(caplog):
@@ -736,7 +743,7 @@ def test_wav_data_offset_standard_and_extended():
         b"fmt \x10\x00\x00\x00" + b"\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00"
         b"data\x04\x00\x00\x00"
     )
-    assert services._wav_data_offset(bytearray(std_wav)) == 44
+    assert services._parse_wav_header(bytearray(std_wav)) == (44, 16000)
 
     list_chunk = b"LIST\x08\x00\x00\x0012345678"
     ext_wav = (
@@ -745,9 +752,9 @@ def test_wav_data_offset_standard_and_extended():
         + list_chunk
         + b"data\x04\x00\x00\x00"
     )
-    assert services._wav_data_offset(bytearray(ext_wav)) == 44 + len(list_chunk)
-    assert services._wav_data_offset(bytearray(b"\x01\x02\x03\x04" * 10)) == 0
-    assert services._wav_data_offset(bytearray(b"RIFF\x00\x00\x00\x00AVI ")) == 0
+    assert services._parse_wav_header(bytearray(ext_wav)) == (44 + len(list_chunk), 16000)
+    assert services._parse_wav_header(bytearray(b"\x01\x02\x03\x04" * 10)) == (0, None)
+    assert services._parse_wav_header(bytearray(b"RIFF\x00\x00\x00\x00AVI ")) == (0, None)
 
 
 def test_tts_stream_odd_byte_leftover_warning_and_pad(caplog):
@@ -870,7 +877,7 @@ def test_smart_turn_detector_predict_lock_and_finish_turn_cancels_task():
             cancelled = True
 
     session.current_turn.smart_turn_task = DummyTask()  # type: ignore
-    session._spawn_task = lambda coro: coro.close()  # type: ignore
+    session._spawn_task = lambda coro, **_kw: coro.close()  # type: ignore
 
     _step(session.finish_turn())
     assert cancelled is True
@@ -934,7 +941,7 @@ async def test_smart_turn_self_cancellation_prevention():
     session.state = VoiceState.LISTENING
 
     spawned_turns = []
-    session._spawn_task = lambda coro: spawned_turns.append(coro) or coro.close()  # type: ignore
+    session._spawn_task = lambda coro, **_kw: spawned_turns.append(coro) or coro.close()  # type: ignore
 
     async def _mock_smart_turn():
         assert session.current_turn is not None
@@ -1112,25 +1119,30 @@ async def test_start_turn_cancel_during_connect_closes_orphan_stt():
 
     async def fake_connect(session_id, turn_id):
         connected_event.set()
-        await proceed_event.wait()
+        try:
+            await proceed_event.wait()
+        except asyncio.CancelledError:
+            await slow_stt.close()
+            raise
         return slow_stt
 
     orig_connect = services.STTClient.connect
     services.STTClient.connect = fake_connect  # type: ignore
 
     try:
-        start_task = asyncio.create_task(session.start_turn())
-        await connected_event.wait()
+        # start_turn trả về ngay (không chặn vòng nhận WebSocket), mở STT ở task nền
+        await asyncio.wait_for(session.start_turn(), timeout=0.2)
+        assert session.state == VoiceState.LISTENING
+        assert session.current_turn is not None and session.current_turn.stt_connecting is True
+        await asyncio.wait_for(connected_event.wait(), timeout=0.2)
 
-        # cancel_turn không bị block bởi turn_lock khi STT đang connect
+        # cancel_turn hủy ngay task connect nền và đóng STT mồ côi
         await asyncio.wait_for(session.cancel_turn(None), timeout=0.2)
         assert session.state == VoiceState.IDLE
         assert session.current_turn is None
-
-        proceed_event.set()
-        await start_task
         assert slow_stt.closed is True
     finally:
+        proceed_event.set()
         services.STTClient.connect = orig_connect  # type: ignore
 
 
@@ -1439,6 +1451,8 @@ async def test_start_turn_preserves_stt_error_code_on_connect_fail():
     services.STTClient.connect = fail_connect  # type: ignore
     try:
         await session.start_turn()
+        assert session.current_turn is not None and session.current_turn.stt_connect_task is not None
+        await session.current_turn.stt_connect_task
         err_ev = next((e for e in events_emitted if e.get("type") == "session.error"), None)
         assert err_ev is not None
         assert err_ev.get("code") == "OVERLOADED"
@@ -1637,3 +1651,730 @@ async def test_safe_send_handles_not_connected_and_oserror():
 
         await session._safe_send(broken_send)
         assert session.closed is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Tests cho Barge-in, Generation Counter & Pre-roll STT Buffering
+# ---------------------------------------------------------------------------
+class _StubSTT:
+    """STT giả tối giản cho các bài test Barge-in."""
+
+    def __init__(self, final_text: str = "", on_close: Any = None) -> None:
+        self.is_active = True
+        self.closed = False
+        self.finished = False
+        self.final_text = final_text
+        self.sent_pcm: list[bytes] = []
+        self._on_close = on_close
+
+    async def send_audio(self, pcm: bytes) -> None:
+        self.sent_pcm.append(pcm)
+        await asyncio.sleep(0)
+
+    async def finish(self) -> str:
+        self.finished = True
+        return self.final_text
+
+    async def events(self):
+        if False:
+            yield {}
+
+    async def close(self) -> None:
+        self.is_active = False
+        self.closed = True
+        if self._on_close:
+            self._on_close()
+
+
+def _make_recording_session(session_id: str) -> tuple[VoiceSession, list[dict[str, Any]], list[bytes]]:
+    session = VoiceSession(session_id=session_id)
+    events: list[dict[str, Any]] = []
+    binaries: list[bytes] = []
+
+    async def mock_send_json(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def mock_send_bin(data: bytes) -> None:
+        binaries.append(data)
+
+    session.send_json_cb = mock_send_json
+    session.send_binary_cb = mock_send_bin
+    return session, events, binaries
+
+
+@pytest.mark.anyio
+async def test_barge_in_during_speaking_cancels_only_response_and_flushes_preroll_fifo():
+    session, events, binaries = _make_recording_session("sess_barge_in_fifo")
+    cancelled = {"llm": False, "tts": False}
+    tts_started = asyncio.Event()
+    stt_connect_gate = asyncio.Event()
+    new_stt = _StubSTT()
+
+    async def slow_llm(_messages):
+        try:
+            yield "Xin chào quý khách. "
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled["llm"] = True
+            raise
+
+    async def slow_tts(_sentence):
+        try:
+            yield b"\x01\x02" * 160
+            tts_started.set()
+            await asyncio.sleep(10)
+            yield b"\x03\x04" * 160
+        except asyncio.CancelledError:
+            cancelled["tts"] = True
+            raise
+
+    async def fake_connect(_sid: str, _tid: str):
+        await stt_connect_gate.wait()
+        return new_stt
+
+    orig = (services.llm_stream, services.tts_stream, services.STTClient.connect)
+    services.llm_stream, services.tts_stream = slow_llm, slow_tts
+    services.STTClient.connect = fake_connect  # type: ignore
+
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.THINKING
+
+        resp_task = session._spawn_task(
+            session._process_turn("turn_1", _StubSTT("Câu hỏi cũ")),  # type: ignore
+            response=True,
+        )
+        await asyncio.wait_for(tts_started.wait(), timeout=1.0)
+        assert session.state == VoiceState.SPEAKING and len(binaries) == 1
+
+        # Frontend gửi turn.interrupt trước, sau đó gửi pre-roll và audio mới trong lúc STT đang mở
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_1"})
+        assert resp_task.done() and cancelled == {"llm": True, "tts": True}
+        assert not session.closed and session.state == VoiceState.LISTENING
+        assert session.current_turn is not None and session.current_turn.turn_id != "turn_1"
+        assert session.current_turn.stt_connecting is True and session.history == []
+
+        frames = [bytes([i, 0]) * 160 for i in (1, 2, 3, 4)]
+        for f in frames[:3]:
+            await session.handle_audio_frame(f)
+        assert new_stt.sent_pcm == []
+
+        stt_connect_gate.set()
+        assert session.current_turn.stt_connect_task is not None
+        await asyncio.wait_for(session.current_turn.stt_connect_task, timeout=1.0)
+        assert not session.current_turn.stt_connecting and session.current_turn.stt_client is new_stt
+
+        await session.handle_audio_frame(frames[3])
+        assert new_stt.sent_pcm == frames
+        assert not new_stt.closed and len(binaries) == 1
+        assert any(e.get("type") == "playback.stop" and e.get("turn_id") == "turn_1" for e in events)
+        assert any(
+            e.get("type") == "voice.state"
+            and e.get("state") == "listening"
+            and e.get("turn_id") == session.current_turn.turn_id
+            for e in events
+        )
+    finally:
+        await session.close()
+        services.llm_stream, services.tts_stream = orig[0], orig[1]
+        services.STTClient.connect = orig[2]  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_barge_in_during_thinking_closes_old_stt_before_new_stt_and_preserves_prior_history():
+    session = VoiceSession(session_id="sess_barge_thinking")
+    session.add_history("user", "Lượt trước")
+    session.add_history("assistant", "Trả lời trước")
+
+    call_order: list[str] = []
+    finish_entered = asyncio.Event()
+
+    class BlockingOldSTT(_StubSTT):
+        async def finish(self) -> str:
+            finish_entered.set()
+            await asyncio.sleep(10)
+            return ""
+
+    async def fake_connect(_sid: str, _tid: str):
+        call_order.append("new_stt_connected")
+        return _StubSTT()
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_think")
+        session.state = VoiceState.THINKING
+        old_stt = BlockingOldSTT(on_close=lambda: call_order.append("old_stt_closed"))
+        session._spawn_task(session._process_turn("turn_think", old_stt), response=True)  # type: ignore
+        await asyncio.wait_for(finish_entered.wait(), timeout=1.0)
+
+        await session.interrupt_turn("turn_think")
+        assert session.current_turn is not None and session.current_turn.stt_connect_task is not None
+        await asyncio.wait_for(session.current_turn.stt_connect_task, timeout=1.0)
+
+        assert call_order == ["old_stt_closed", "new_stt_connected"]
+        assert len(session.history) == 2 and session.history[0]["content"] == "Lượt trước"
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_duplicate_and_stale_barge_in_events_do_not_spawn_extra_stt():
+    session = VoiceSession(session_id="sess_dup_barge")
+    connect_calls = 0
+
+    async def fake_connect(_sid: str, _tid: str):
+        nonlocal connect_calls
+        connect_calls += 1
+        return _StubSTT()
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.SPEAKING
+
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_1"})
+        first_new_turn_id = session.current_turn_id
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_1"})
+        await session.handle_event({"type": "turn.interrupt"})
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_0"})
+
+        assert session.current_turn_id == first_new_turn_id
+        assert session.current_turn is not None
+        if session.current_turn.stt_connect_task:
+            await session.current_turn.stt_connect_task
+        assert connect_calls == 1 and session.state == VoiceState.LISTENING
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_stale_audio_chunk_blocked_under_send_lock_after_barge_in():
+    session, sent_json, sent_bin = _make_recording_session("sess_lock_guard")
+    session.current_turn = TurnState(turn_id="turn_old")
+    session.state = VoiceState.SPEAKING
+
+    await session.send_lock.acquire()
+    stale_emit_task = asyncio.create_task(session.emit_audio_chunk("turn_old", 1, b"\xaa\xbb" * 10))
+    stale_delta_task = asyncio.create_task(
+        session.emit_event("assistant.text.delta", turn_id="turn_old", text="rò rỉ", active_turn_only=True)
+    )
+    await asyncio.sleep(0)
+
+    session.current_turn = TurnState(turn_id="turn_new")
+    session.send_lock.release()
+
+    await asyncio.gather(stale_emit_task, stale_delta_task)
+    assert sent_json == [] and sent_bin == []
+
+
+@pytest.mark.anyio
+async def test_finish_turn_while_stt_connecting_preserves_buffered_audio_and_finishes():
+    """Kết thúc lượt trong lúc STT đang bắt tay vẫn giữ FIFO audio, xả đủ và chạy trọn pipeline LLM -> TTS."""
+    session, events, _ = _make_recording_session("sess_finish_during_connect")
+    connect_started = asyncio.Event()
+    connect_gate = asyncio.Event()
+    delayed_stt = _StubSTT("Kiểm tra bưu gửi")
+
+    async def fake_connect(_sid: str, _tid: str):
+        connect_started.set()
+        try:
+            await connect_gate.wait()
+            return delayed_stt
+        except asyncio.CancelledError:
+            await delayed_stt.close()
+            raise
+
+    async def fake_llm(_messages):
+        yield "Bưu gửi của bạn đang được vận chuyển."
+
+    async def fake_tts(_sentence):
+        yield b"\x01\x02" * 80
+
+    orig = (services.STTClient.connect, services.llm_stream, services.tts_stream)
+    services.STTClient.connect = fake_connect  # type: ignore
+    services.llm_stream = fake_llm
+    services.tts_stream = fake_tts
+
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.SPEAKING
+
+        await session.interrupt_turn("turn_1")
+        new_tid = session.current_turn_id
+        assert new_tid is not None
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+
+        chunk_1 = b"\x01\x00" * 160
+        chunk_2 = b"\x02\x00" * 160
+        await session.handle_audio_frame(chunk_1)
+        await session.handle_audio_frame(chunk_2)
+
+        # `finish_turn` chuyển THINKING ngay mà không chặn và không hủy `stt_connect_task`
+        await session.finish_turn(new_tid, require_turn_id=True)
+        assert session.state == VoiceState.THINKING
+        assert delayed_stt.closed is False
+        assert session.current_turn is not None and session.current_turn.finish_requested is True
+
+        # Sau khi STT bắt tay xong: xả đủ 2 chunk FIFO -> finish -> LLM -> TTS -> đóng STT sạch
+        connect_task = session.current_turn.stt_connect_task
+        assert connect_task is not None
+        connect_gate.set()
+        await asyncio.wait_for(connect_task, timeout=1.0)
+        await asyncio.gather(*list(session.response_tasks), return_exceptions=True)
+
+        assert delayed_stt.sent_pcm == [chunk_1, chunk_2]
+        assert delayed_stt.finished is True
+        assert delayed_stt.closed is True
+        assert any(e.get("type") == "transcript.final" and e.get("text") == "Kiểm tra bưu gửi" for e in events)
+        assert any(
+            e.get("type") == "assistant.text.done" and "đang được vận chuyển" in e.get("text", "")
+            for e in events
+        )
+        assert len(session.history) == 2
+    finally:
+        connect_gate.set()
+        await session.close()
+        services.STTClient.connect = orig[0]  # type: ignore
+        services.llm_stream = orig[1]
+        services.tts_stream = orig[2]
+
+
+@pytest.mark.anyio
+async def test_barge_in_then_cancel_or_disconnect_cleans_up_orphan_stt():
+    session = VoiceSession(session_id="sess_barge_disconnect")
+    connect_started = asyncio.Event()
+    connect_release = asyncio.Event()
+    orphan = _StubSTT()
+
+    async def fake_connect(_sid: str, _tid: str):
+        connect_started.set()
+        await connect_release.wait()
+        return orphan
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.SPEAKING
+
+        await session.interrupt_turn("turn_1")
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+        await session.handle_audio_frame(b"\x01\x02" * 160)
+
+        await session.close()
+        connect_release.set()
+        await asyncio.sleep(0.02)
+
+        assert session.closed is True and session.current_turn is None
+        assert session.active_tasks == set() and session.response_tasks == set()
+    finally:
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_barge_in_from_idle_after_turn_completion_starts_new_turn_with_preroll():
+    session = VoiceSession(session_id="sess_barge_idle_race")
+    new_stt = _StubSTT()
+
+    async def fake_connect(_sid: str, _tid: str):
+        return new_stt
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.IDLE
+
+        await session.interrupt_turn("turn_1")
+        await session.handle_audio_frame(b"\x05\x06" * 160)
+        assert session.current_turn is not None and session.current_turn.stt_connect_task is not None
+        await session.current_turn.stt_connect_task
+
+        assert session.state == VoiceState.LISTENING
+        assert session.current_turn.turn_id != "turn_1"
+        assert new_stt.sent_pcm == [b"\x05\x06" * 160]
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_barge_in_full_follow_up_turn_succeeds_after_cancellation():
+    session, events, sent_chunks = _make_recording_session("sess_barge_followup")
+    tts_turn1_sent = asyncio.Event()
+
+    async def mock_llm(messages):
+        if messages[-1]["content"] == "Câu 1":
+            yield "Trả lời dài cho câu một. "
+            await asyncio.sleep(10)
+        else:
+            yield "Trả lời mới cho câu hai."
+
+    async def mock_tts(sentence):
+        if "một" in sentence:
+            yield b"\x11\x11" * 160
+            tts_turn1_sent.set()
+            await asyncio.sleep(10)
+        else:
+            yield b"\x22\x22" * 160
+
+    async def fake_connect(_sid: str, _tid: str):
+        return _StubSTT("Câu 2")
+
+    orig = (services.llm_stream, services.tts_stream, services.STTClient.connect)
+    services.llm_stream, services.tts_stream = mock_llm, mock_tts
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.THINKING
+
+        session._spawn_task(session._process_turn("turn_1", _StubSTT("Câu 1")), response=True)  # type: ignore
+        await asyncio.wait_for(tts_turn1_sent.wait(), timeout=1.0)
+
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_1"})
+        turn2_id = session.current_turn_id
+        assert turn2_id is not None and turn2_id != "turn_1"
+        assert session.current_turn is not None and session.current_turn.stt_connect_task is not None
+        await session.current_turn.stt_connect_task
+
+        await session.handle_event({"type": "turn.finish", "turn_id": turn2_id})
+        await asyncio.gather(*list(session.response_tasks), return_exceptions=True)
+
+        assert any(
+            e.get("type") == "assistant.text.done"
+            and e.get("turn_id") == turn2_id
+            and e.get("text") == "Trả lời mới cho câu hai."
+            for e in events
+        )
+        assert b"\x22\x22" * 160 in sent_chunks
+        assert session.history == [
+            {"role": "user", "content": "Câu 2"},
+            {"role": "assistant", "content": "Trả lời mới cho câu hai."},
+        ]
+    finally:
+        await session.close()
+        services.llm_stream, services.tts_stream = orig[0], orig[1]
+        services.STTClient.connect = orig[2]  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_barge_in_stt_connect_error_and_pending_audio_cap():
+    turn = TurnState(turn_id="turn_cap")
+    chunk = b"\x00\x01" * 16_000  # 32,000 bytes
+    for _ in range(12):  # 384,000 bytes > 256,000 cap
+        turn.buffer_pending_stt(chunk)
+    assert turn.pending_stt_bytes <= settings.turn_max_audio_bytes
+
+    session, events, _ = _make_recording_session("sess_barge_overload")
+
+    async def fail_connect(_sid: str, _tid: str):
+        raise services.STTError("Quá tải", code="OVERLOADED")
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fail_connect  # type: ignore
+    try:
+        session.current_turn = TurnState(turn_id="turn_1")
+        session.state = VoiceState.SPEAKING
+
+        await session.interrupt_turn("turn_1")
+        assert session.current_turn is not None and session.current_turn.stt_connect_task is not None
+        await session.current_turn.stt_connect_task
+
+        assert session.state == VoiceState.ERROR
+        assert any(e.get("type") == "session.error" and e.get("code") == "OVERLOADED" for e in events)
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_finalize_llm_does_not_mutate_history_when_turn_inactive():
+    """`_finalize_llm` không được ghi vào `history` nếu lượt thoại đã bị ngắt hoặc chuyển `ERROR`."""
+    session, events, _ = _make_recording_session("sess_finalize_inactive")
+    session.state = VoiceState.ERROR
+    session.current_turn = TurnState(turn_id="turn_err")
+    q: asyncio.Queue[str | None] = asyncio.Queue()
+
+    await session._finalize_llm("turn_err", "Câu hỏi", ["Trả lời"], TTSStreamer(), q)
+    assert events == []
+    assert session.history == []
+
+
+@pytest.mark.anyio
+async def test_rapid_consecutive_barge_ins_close_previous_connect_tasks_cleanly():
+    """Nhiều lượt barge-in liên tiếp (kể cả khi `stt_connect_task` chưa kết nối xong) đều đóng sạch slot cũ trước khi mở mới."""
+    session, _, _ = _make_recording_session("sess_rapid_barge")
+    created: list[_StubSTT] = []
+    call_order: list[str] = []
+    connect_started = asyncio.Event()
+    connect_release = asyncio.Event()
+
+    async def fake_connect(_sid: str, _tid: str):
+        idx = len(created) + 1
+        call_order.append(f"connect_{idx}")
+        stt = _StubSTT("ok", on_close=lambda i=idx: call_order.append(f"close_{i}"))
+        created.append(stt)
+        try:
+            if idx == 1:
+                connect_started.set()
+                await connect_release.wait()
+            return stt
+        except asyncio.CancelledError:
+            await stt.close()
+            raise
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.state = VoiceState.SPEAKING
+        session.current_turn = TurnState(turn_id="turn_1")
+
+        # Barge-in lần 1 -> STT 1 đang connect chậm
+        await session.interrupt_turn("turn_1")
+        turn_2_id = session.current_turn_id
+        assert turn_2_id is not None
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+
+        # Kết thúc turn 2 sớm trong lúc STT 1 vẫn đang connect, rồi barge-in lần 2 ngay lập tức
+        await session.finish_turn(turn_2_id, require_turn_id=True)
+        assert session.state == VoiceState.THINKING
+        await session.interrupt_turn(turn_2_id)
+        turn_3 = session.current_turn
+        assert turn_3 is not None and turn_3.stt_connect_task is not None
+        await asyncio.wait_for(turn_3.stt_connect_task, timeout=1.0)
+
+        assert created[0].closed is True
+        assert created[1].closed is False
+        assert call_order == ["connect_1", "close_1", "connect_2"]
+        assert session.state == VoiceState.LISTENING
+        assert turn_3.turn_id != turn_2_id
+    finally:
+        connect_release.set()
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_barge_in_immediately_acloses_paused_llm_and_tts_streams():
+    """Khi ngắt lời đúng lúc generator LLM/TTS đang dừng tại `yield`, `aclose()` phải chạy ngay (không chờ GC)."""
+    session, _, _ = _make_recording_session("sess_aclosing")
+    closed_flags = {"llm": False, "tts": False}
+    send_gate = asyncio.Event()
+    tts_sending = asyncio.Event()
+
+    async def llm_gen(_messages):
+        try:
+            yield "Xin chào quý khách hàng. "
+            yield "Phần này không bao giờ được đọc tiếp."
+        finally:
+            closed_flags["llm"] = True
+
+    async def tts_gen(_sentence):
+        try:
+            yield b"\x01\x02" * 80
+            yield b"\x03\x04" * 80
+        finally:
+            closed_flags["tts"] = True
+
+    async def slow_send_bin(_data: bytes) -> None:
+        tts_sending.set()
+        await send_gate.wait()
+
+    async def fake_connect(_sid: str, _tid: str):
+        return _StubSTT("Câu mới")
+
+    orig = (services.llm_stream, services.tts_stream, services.STTClient.connect)
+    services.llm_stream, services.tts_stream = llm_gen, tts_gen
+    services.STTClient.connect = fake_connect  # type: ignore
+    session.send_binary_cb = slow_send_bin
+    try:
+        session.state = VoiceState.THINKING
+        session.current_turn = TurnState(turn_id="turn_1")
+        session._spawn_task(session._process_turn("turn_1", _StubSTT("Câu 1")), response=True)  # type: ignore
+        await asyncio.wait_for(tts_sending.wait(), timeout=1.0)
+
+        await session.interrupt_turn("turn_1")
+        assert closed_flags == {"llm": True, "tts": True}
+    finally:
+        send_gate.set()
+        await session.close()
+        services.llm_stream, services.tts_stream = orig[0], orig[1]
+        services.STTClient.connect = orig[2]  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_interrupt_rejected_in_error_and_allows_clean_retry():
+    """`turn.interrupt` bị bỏ qua khi phiên đang ở `ERROR`; `turn.start` sau đó mở lượt mới sạch sẽ."""
+    session, events, _ = _make_recording_session("sess_err_barge_retry")
+
+    class OpenEventsSTT(_StubSTT):
+        async def events(self):
+            await asyncio.sleep(10)
+            if False:
+                yield {}
+
+    retry_stt = OpenEventsSTT("Thử lại")
+
+    async def fake_connect(_sid: str, _tid: str):
+        return retry_stt
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    try:
+        session.state = VoiceState.SPEAKING
+        session.current_turn = TurnState(turn_id="turn_1")
+
+        await session._fail_turn("TTS_TIMEOUT", "TTS timeout", turn_id="turn_1")
+        assert session.state == VoiceState.ERROR
+
+        await session.handle_event({"type": "turn.interrupt", "turn_id": "turn_1"})
+        assert session.state == VoiceState.ERROR
+        assert session.current_turn_id == "turn_1"
+
+        await session.handle_event({"type": "turn.start"})
+        assert session.state == VoiceState.LISTENING
+        assert session.current_turn is not None and session.current_turn.turn_id != "turn_1"
+        assert session.current_turn.stt_connect_task is not None
+        await session.current_turn.stt_connect_task
+        assert session.current_turn.stt_client is retry_stt
+        assert session.current_turn.stt_forward_task is not None
+        assert session.current_turn.no_speech_task is not None
+        err_ev = next((e for e in events if e.get("type") == "session.error"), None)
+        assert err_ev is not None and err_ev.get("turn_id") == "turn_1"
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_interrupt_turn_disconnect_during_set_state_does_not_spawn_stt():
+    """Nếu WebSocket đóng trong lúc phát `playback.stop`/`voice.state`, `interrupt_turn` không mở STT mới."""
+    session = VoiceSession(session_id="sess_interrupt_disconnect")
+    connect_called = False
+
+    async def fake_connect(_sid: str, _tid: str):
+        nonlocal connect_called
+        connect_called = True
+        return _StubSTT()
+
+    async def disconnect_on_state(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "voice.state":
+            session.closed = True
+
+    orig_connect = services.STTClient.connect
+    services.STTClient.connect = fake_connect  # type: ignore
+    session.send_json_cb = disconnect_on_state
+    try:
+        session.state = VoiceState.SPEAKING
+        session.current_turn = TurnState(turn_id="turn_1")
+
+        await session.interrupt_turn("turn_1")
+        await asyncio.sleep(0.02)
+
+        assert session.closed is True
+        assert connect_called is False
+        assert session.active_tasks == set()
+    finally:
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+
+
+@pytest.mark.anyio
+async def test_fail_turn_duplicate_does_not_double_emit():
+    """Gọi `_fail_turn` lặp lại trên cùng lượt lỗi chỉ phát đúng 1 `session.error`."""
+    session, events, _ = _make_recording_session("sess_fail_dup")
+    session.state = VoiceState.LISTENING
+    session.current_turn = TurnState(turn_id="turn_2")
+
+    await session._fail_turn("STT_TIMEOUT", "timeout", turn_id="turn_2")
+    await session._fail_turn("STT_TIMEOUT", "timeout duplicate", turn_id="turn_2")
+    err_events = [e for e in events if e.get("type") == "session.error"]
+    assert len(err_events) == 1
+    assert err_events[0].get("turn_id") == "turn_2"
+    assert session.state == VoiceState.ERROR
+
+
+def test_config_resolves_relative_smart_turn_model_path():
+    custom = Settings(_env_file=None, smart_turn_model_path="models/smart-turn-v3.2-cpu.onnx")
+    assert custom.smart_turn_model_path.is_absolute()
+    assert custom.smart_turn_model_path.name == "smart-turn-v3.2-cpu.onnx"
+    assert custom.no_smart_turn_silence_seconds == 1.5
+
+
+def test_silence_timeout_uses_short_threshold_when_smart_turn_unavailable():
+    session = VoiceSession(session_id="sess_no_st")
+    session.current_turn = TurnState(
+        turn_id="turn_no_st",
+        has_speech=True,
+        last_speech_time=time.monotonic() - 2.0,
+    )
+    orig_session = services.smart_turn_detector.session
+    services.smart_turn_detector.session = None
+    try:
+        assert services.smart_turn_detector.is_ready is False
+        assert session.is_silence_timeout() is True
+    finally:
+        services.smart_turn_detector.session = orig_session
+
+
+@pytest.mark.anyio
+async def test_tts_stream_reads_actual_wav_sample_rate_and_forwards_metadata():
+    # WAV header với sample rate 24000 Hz (0x00005dc0 -> c0 5d 00 00)
+    fmt_24k = b"fmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00"
+    body = b"WAVE" + fmt_24k + b"data\x04\x00\x00\x00"
+    wav_24k = b"RIFF" + len(body).to_bytes(4, "little") + body + b"\x01\x02\x03\x04"
+
+    class MockResp:
+        status_code = 200
+
+        async def aiter_bytes(self):
+            yield wav_24k
+
+    class MockClient:
+        is_closed = False
+
+        @asynccontextmanager
+        async def stream(self, *_args, **_kwargs):
+            yield MockResp()
+
+    orig_client_fn = services.get_http_client
+    services.get_http_client = lambda: MockClient()  # type: ignore
+    try:
+        session, events, binaries = _make_recording_session("sess_wav_sr")
+        session.state = VoiceState.THINKING
+        session.current_turn = TurnState(turn_id="turn_24k")
+        q: asyncio.Queue[str | None] = asyncio.Queue()
+        await q.put("Xin chào")
+        await q.put(None)
+        await session._stream_tts("turn_24k", q)
+
+        chunk_ev = next((e for e in events if e.get("type") == "assistant.audio.chunk"), None)
+        assert chunk_ev is not None
+        assert chunk_ev.get("sample_rate") == 24000
+        assert binaries == [b"\x01\x02\x03\x04"]
+    finally:
+        services.get_http_client = orig_client_fn
+
+
+@pytest.mark.anyio
+async def test_handle_ws_message_does_not_swallow_internal_json_decode_error():
+    import json as json_mod
+
+    session, events, _ = _make_recording_session("sess_json_scope")
+
+    async def boom_handle_event(_payload: dict[str, Any]) -> None:
+        raise json_mod.JSONDecodeError("internal", "x", 0)
+
+    session.handle_event = boom_handle_event  # type: ignore
+    with pytest.raises(json_mod.JSONDecodeError):
+        await main._handle_ws_message(session, {"text": '{"type": "turn.start"}'})
+    assert events == []
+
+
+
+
+

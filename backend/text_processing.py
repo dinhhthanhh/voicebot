@@ -18,12 +18,12 @@ from backend.config import settings
 # =============================================================================
 # 1. Lọc từ đệm nhận dạng giọng nói (ASR Filler Filter)
 # =============================================================================
-FILLER_WORDS = {"ừ", "ừm", "ờ", "ờm", "à", "ư", "hử", "hả", "ơ", "ớ", "ể"}
+FILLER_WORDS = {"ừm", "ờm", "à", "ư", "hử", "ơ", "ớ", "ể"}
 _FILLER_RE = re.compile(r"\b(?:à\s+mà|ừ\s+thì|ờ\s+thì)\b|[^\w\s]+")
 
 
 def is_filler(text: str) -> bool:
-    """Kiểm tra transcript đầu vào có rỗng hoặc chỉ toàn từ đệm (ừ, à, ờ...) hay không."""
+    """Kiểm tra transcript đầu vào có rỗng hoặc chỉ toàn từ đệm (ừm, ờm, à...) hay không."""
     return all(w in FILLER_WORDS for w in _FILLER_RE.sub(" ", text.lower()).split())
 
 
