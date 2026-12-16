@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
@@ -91,14 +91,14 @@ class STTClient:
     def __init__(self, session_id: str, turn_id: str, request_id: str) -> None:
         self.session_id, self.turn_id, self.request_id = session_id, turn_id, request_id
         self.is_active = True                              # Còn mở để nhận/gửi audio hay không
-        self.created_at = time.monotonic()                 # Mốc bắt đầu để giới hạn thời lượng audio
         self.websocket: ClientConnection | None = None     # Kết nối WebSocket tới server STT
-        self.event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()  # Hàng đợi event đẩy ra ngoài
+        self.event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self.recv_task: asyncio.Task[None] | None = None   # Task nền chạy `_recv_loop`
-        self.is_ready = asyncio.Event()                    # Bật khi server phản hồi `ready` (hoặc lỗi sớm)
-        self.is_done = asyncio.Event()                     # Bật khi nhận được `final` hoặc kết nối đóng
+        self.is_ready = asyncio.Event()                    # Bật khi server phản hồi `ready`
+        self.is_done = asyncio.Event()                     # Bật khi nhận `final` hoặc đóng kết nối
         self.final_text = ""                               # Kết quả nhận dạng cuối cùng
-        self.error_payload: dict[str, Any] | None = None   # Payload lỗi nhận từ server hoặc mất kết nối
+        self._has_final = False                            # Đã nhận gói `final` từ server hay chưa
+        self.error_payload: dict[str, Any] | None = None   # Payload lỗi từ server hoặc đường truyền
         self._closed = False                               # Cờ idempotent đảm bảo chỉ đóng một lần
 
     # --- Các hàm nhánh nội bộ ---
@@ -118,6 +118,7 @@ class STTClient:
             self.is_ready.set()
         elif message_type == "final":
             self.final_text = message.get("text", "")
+            self._has_final = True
             self.is_done.set()
         elif message_type == "error":
             self.error_payload = message
@@ -129,8 +130,8 @@ class STTClient:
         return message_type in ("final", "error")
 
     async def _on_disconnect(self, message: str) -> None:
-        """Ghi nhận lỗi mất kết nối nếu WebSocket đóng trước khi có kết quả `final` hoặc lỗi trước đó."""
-        if not self.final_text and not self.error_payload:
+        """Ghi nhận lỗi mất kết nối nếu WebSocket đóng trước khi có kết quả `final` hoặc lỗi."""
+        if not self._has_final and not self.error_payload:
             self.error_payload = {
                 "type": "error",
                 "error_code": "CONNECTION_CLOSED",
@@ -271,22 +272,12 @@ class STTClient:
     async def send_audio(self, pcm_bytes: bytes) -> None:
         """Gửi một khung âm thanh PCM 16-bit lên kết nối STT đang hoạt động."""
         if not self.is_active or not self.websocket:
-            raise STTError("STT session đã đóng hoặc không hoạt động.")
-        if time.monotonic() - self.created_at > settings.stt_max_duration_seconds:
-            raise STTError(
-                f"Phiên nhận dạng vượt quá thời lượng tối đa {int(settings.stt_max_duration_seconds)} giây.",
-                code="AUDIO_TOO_LONG",
-            )
-        if len(pcm_bytes) > 1024 * 1024:
-            raise STTError("Frame audio vượt quá giới hạn 1 MiB.", code="AUDIO_FRAME_TOO_LARGE")
+            raise STTError("STT session đã đóng hoặc không hoạt động.", code="CONNECTION_CLOSED")
         try:
             await self.websocket.send(pcm_bytes)
         except websockets.ConnectionClosed as exc:
             self.is_active = False
-            raise STTError("Kết nối STT bị ngắt khi gửi audio.") from exc
-        except Exception as exc:
-            self.is_active = False
-            raise STTError(f"Lỗi gửi audio tới STT: {exc}", code="STT_SEND_ERROR") from exc
+            raise STTError("Kết nối STT bị ngắt khi gửi audio.", code="CONNECTION_CLOSED") from exc
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Yield lần lượt các sự kiện `partial`, `vad`, `error` nhận từ Qwen3-ASR."""
@@ -299,9 +290,8 @@ class STTClient:
         """Gửi lệnh kết thúc thu âm, chờ transcript `final` từ server rồi tự động đóng kết nối."""
         wait_timeout = timeout if timeout is not None else settings.stt_finish_timeout
         timed_out = False
-        disconnected_early = not (self.websocket and self.is_active)
         try:
-            if not disconnected_early and self.websocket:
+            if self.is_active and self.websocket:
                 try:
                     await self.websocket.send(json.dumps({"type": "finish"}))
                     await asyncio.wait_for(self.is_done.wait(), timeout=wait_timeout)
@@ -309,22 +299,18 @@ class STTClient:
                     timed_out = True
                 except websockets.ConnectionClosed:
                     self.is_active = False
-                    disconnected_early = True
 
-            if not self.final_text:
-                # Thứ tự ưu tiên lỗi: lỗi server/mất kết nối giữa chừng -> mất kết nối trước khi finish -> timeout
+            if not self.final_text and not self._has_final:
                 self._raise_if_error("STT_ERROR", "Lỗi nhận dạng.")
-                if disconnected_early:
-                    raise STTError(
-                        "Kết nối STT đã mất hoặc không hoạt động trước khi hoàn tất.",
-                        code="CONNECTION_CLOSED",
-                    )
                 if timed_out:
                     raise STTError(
                         f"Hết thời gian chờ phản hồi STT sau {wait_timeout}s.",
                         code="STT_TIMEOUT",
                     )
-
+                raise STTError(
+                    "Kết nối STT đã mất hoặc không hoạt động trước khi hoàn tất.",
+                    code="CONNECTION_CLOSED",
+                )
             return self.final_text
         finally:
             await self.close()
@@ -425,140 +411,75 @@ async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
 # =============================================================================
 # 4. TTS Adapter (ZeroTTS HTTP Stream)
 # =============================================================================
-# --- Các hàm nhánh xử lý WAV / PCM ---
-def _parse_wav_header(header_buf: bytearray) -> tuple[int | None, int | None]:
-    """Duyệt cấu trúc RIFF/WAVE để lấy `(data_offset, sample_rate)` (trả `None` nếu chưa đủ header)."""
-    buf_len = len(header_buf)
-    if buf_len < 4:
-        return None, None
-    if not header_buf.startswith(b"RIFF"):
-        return 0, None  # Stream PCM thô không có WAV header
+def _strip_wav_header(buf: bytearray) -> tuple[int | None, int]:
+    """Tách RIFF/WAVE header để lấy `(data_offset, sample_rate)`; trả `None` nếu chưa đủ byte."""
+    default_sr = settings.tts_sample_rate
+    buf_len = len(buf)
+    if not buf.startswith(b"RIFF"[: min(buf_len, 4)]):
+        return 0, default_sr
     if buf_len < 12:
-        return None, None
-    if header_buf[8:12] != b"WAVE":
-        logger.warning("Stream bắt đầu bằng RIFF nhưng thiếu marker WAVE; giữ nguyên stream.")
-        return 0, None
+        return None, default_sr
+    if buf[8:12] != b"WAVE":
+        return 0, default_sr
 
-    offset, sample_rate = 12, None
+    offset, sample_rate = 12, default_sr
     while offset + 8 <= buf_len:
-        chunk_id = bytes(header_buf[offset : offset + 4])
-        chunk_size = int.from_bytes(header_buf[offset + 4 : offset + 8], "little")
+        chunk_id = bytes(buf[offset : offset + 4])
+        chunk_size = int.from_bytes(buf[offset + 4 : offset + 8], "little")
         if chunk_id == b"data":
             return offset + 8, sample_rate
-        if chunk_id == b"fmt " and chunk_size >= 16 and offset + 16 <= buf_len:
-            sample_rate = int.from_bytes(header_buf[offset + 12 : offset + 16], "little") or None
-        # Theo chuẩn RIFF, mọi chunk kích thước lẻ đều được đệm 1 byte 0 ở cuối để căn chẵn 2 byte
         next_offset = offset + 8 + chunk_size + (chunk_size % 2)
         if next_offset > buf_len:
-            return None, sample_rate
+            break
+        if chunk_id == b"fmt " and chunk_size >= 16:
+            sample_rate = int.from_bytes(buf[offset + 12 : offset + 16], "little") or default_sr
         offset = next_offset
-    return (0, sample_rate) if buf_len > 65536 else (None, sample_rate)
+    return (0, default_sr) if buf_len > 65536 else (None, sample_rate)
 
 
-def _process_tts_chunk(
-    raw_chunk: bytes, header_parsed: bool, header_buf: bytearray, leftover: bytes
-) -> tuple[bytes, bool, bytes, int | None]:
-    """Loại bỏ WAV header (đọc kèm sample rate từ `fmt `) và căn chẵn bội số 2 byte cho PCM 16-bit."""
-    detected_sr: int | None = None
-    if not header_parsed:
-        header_buf.extend(raw_chunk)
-        data_offset, detected_sr = _parse_wav_header(header_buf)
-        if data_offset is None:
-            return b"", False, leftover, None
-        raw_chunk = bytes(header_buf[data_offset:])
-        header_buf.clear()
-        header_parsed = True
-
-    if leftover:
-        raw_chunk = leftover + raw_chunk
-    # Giữ lại 1 byte lẻ cuối cùng để ghép với chunk kế tiếp, tránh lệch ranh giới sample 16-bit
-    if len(raw_chunk) % 2 != 0:
-        return raw_chunk[:-1], header_parsed, raw_chunk[-1:], detected_sr
-    return raw_chunk, header_parsed, b"", detected_sr
-
-
-def _validate_tts_stream_result(
-    header_parsed: bool, header_buf: bytearray, raw_bytes: int, pcm_bytes: int
-) -> None:
-    """Kiểm tra tính hợp lệ của stream TTS sau khi đọc hết HTTP 200 body."""
-    if not header_parsed and header_buf:
-        logger.error("ZeroTTS trả về WAV header không đầy đủ (%d bytes).", len(header_buf))
-        raise TTSError("Dữ liệu âm thanh từ TTS không hợp lệ (header bị cắt cụt).", code="TTS_INVALID_AUDIO")
-    if pcm_bytes == 0:
-        logger.error("ZeroTTS trả về HTTP 200 nhưng không có dữ liệu PCM (raw_bytes=%d).", raw_bytes)
-        raise TTSError("TTS không trả về dữ liệu âm thanh.", code="TTS_EMPTY_AUDIO")
-
-
-class _TTSAudioStream:
-    """Async iterator bọc stream ZeroTTS để truyền kèm `sample_rate` thực tế đọc từ WAV header."""
-
-    def __init__(self, text: str) -> None:
-        self.sample_rate: int = settings.tts_sample_rate
-        self._gen: AsyncGenerator[bytes, None] = self._iter_pcm(text)
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        return self
-
-    async def __anext__(self) -> bytes:
-        return await self._gen.__anext__()
-
-    async def aclose(self) -> None:
-        await self._gen.aclose()
-
-    async def _iter_pcm(self, text: str) -> AsyncGenerator[bytes, None]:
-        if not settings.tts_base_url:
-            raise TTSError("TTS_BASE_URL chưa cấu hình.", code="CONFIG_ERROR")
-        clean_text = text.strip()
-        if not clean_text:
-            return
-        url = settings.tts_stream_url
-        timeout = settings.tts_timeout_seconds
-        client = get_http_client()
-        try:
-            async with client.stream(
-                "POST",
-                url,
-                json={"text": clean_text, "voice": settings.tts_voice},
-                timeout=httpx.Timeout(timeout, connect=10.0),
-            ) as resp:
-                if resp.status_code != 200:
-                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
-                    raise TTSError(f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}", code=f"HTTP_{resp.status_code}")
-
-                header_parsed, header_buf, leftover = False, bytearray(), b""
-                raw_bytes, pcm_bytes = 0, 0
-                async for raw_chunk in resp.aiter_bytes():
-                    if not raw_chunk:
+async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]:
+    """Gọi ZeroTTS HTTP stream, tách WAV header và yield `(even_pcm_bytes, sample_rate)`."""
+    if not settings.tts_base_url:
+        raise TTSError("TTS_BASE_URL chưa cấu hình.", code="CONFIG_ERROR")
+    clean_text = text.strip()
+    if not clean_text:
+        return
+    timeout = settings.tts_timeout_seconds
+    try:
+        async with get_http_client().stream(
+            "POST",
+            settings.tts_stream_url,
+            json={"text": clean_text, "voice": settings.tts_voice},
+            timeout=httpx.Timeout(timeout, connect=10.0),
+        ) as resp:
+            if resp.status_code != 200:
+                err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                raise TTSError(
+                    f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}",
+                    code=f"HTTP_{resp.status_code}",
+                )
+            header_parsed, header_buf, leftover = False, bytearray(), b""
+            sample_rate = settings.tts_sample_rate
+            async for raw_chunk in resp.aiter_bytes():
+                if not header_parsed:
+                    header_buf.extend(raw_chunk)
+                    data_offset, sample_rate = _strip_wav_header(header_buf)
+                    if data_offset is None:
                         continue
-                    raw_bytes += len(raw_chunk)
-                    aligned_data, header_parsed, leftover, detected_sr = _process_tts_chunk(
-                        raw_chunk, header_parsed, header_buf, leftover
-                    )
-                    self.sample_rate = detected_sr or self.sample_rate
-                    if aligned_data:
-                        pcm_bytes += len(aligned_data)
-                        yield aligned_data
-
-                if leftover:
-                    logger.warning(
-                        "Dữ liệu PCM từ TTS không hợp lệ (stream kết thúc với %d byte lẻ). Căn chỉnh 1 byte null để bảo toàn sample 16-bit.",
-                        len(leftover),
-                    )
-                    padded = leftover + b"\x00"
-                    pcm_bytes += len(padded)
-                    yield padded
-
-                _validate_tts_stream_result(header_parsed, header_buf, raw_bytes, pcm_bytes)
-        except httpx.TimeoutException as exc:
-            raise TTSError(f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT") from exc
-        except httpx.RequestError as exc:
-            raise TTSError(f"Lỗi kết nối tới TTS: {exc}", code="TTS_CONNECTION_ERROR") from exc
-
-
-# --- Hàm chính gọi TTS ---
-def tts_stream(text: str) -> _TTSAudioStream:
-    """Gọi ZeroTTS HTTP stream và trả về async iterator PCM 16-bit kèm `sample_rate` thực tế từ WAV."""
-    return _TTSAudioStream(text)
+                    raw_chunk = bytes(header_buf[data_offset:])
+                    header_buf.clear()
+                    header_parsed = True
+                pcm = leftover + raw_chunk
+                even_len = len(pcm) & ~1
+                leftover = pcm[even_len:]
+                if even_len:
+                    yield pcm[:even_len], sample_rate
+    except httpx.TimeoutException as exc:
+        raise TTSError(
+            f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise TTSError(f"Lỗi kết nối tới TTS: {exc}", code="TTS_CONNECTION_ERROR") from exc
 
 
 # =============================================================================

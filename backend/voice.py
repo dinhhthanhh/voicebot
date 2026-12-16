@@ -452,15 +452,18 @@ class VoiceSession:
                 if sentence is None or not self.is_active_turn(turn_id, not_error=True):
                     break
                 async with _closing_stream(services.tts_stream(sentence)) as tts_gen:
-                    async for pcm_chunk in tts_gen:
+                    async for pcm_chunk, sample_rate in tts_gen:
                         if not self.is_active_turn(turn_id, not_error=True):
                             return
-                        sample_rate = getattr(tts_gen, "sample_rate", settings.tts_sample_rate)
                         if self.state != VoiceState.SPEAKING:
                             await self.set_state(VoiceState.SPEAKING)
-                        # Cộng dồn mốc dự kiến loa client phát hết audio đã gửi (PCM 16-bit mono = 2 byte/sample)
-                        play_cursor = max(play_cursor, time.monotonic()) + (len(pcm_chunk) / (sample_rate * 2))
-                        await self.emit_audio_chunk(turn_id, chunk_id, pcm_chunk, sample_rate=sample_rate)
+                        # Cộng dồn mốc dự kiến loa client phát hết audio đã gửi (PCM 16-bit mono)
+                        play_cursor = max(play_cursor, time.monotonic()) + (
+                            len(pcm_chunk) / (sample_rate * 2)
+                        )
+                        await self.emit_audio_chunk(
+                            turn_id, chunk_id, pcm_chunk, sample_rate=sample_rate
+                        )
                         chunk_id += 1
 
             if self.is_active_turn(turn_id, not_error=True):
