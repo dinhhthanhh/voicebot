@@ -2064,10 +2064,19 @@ async def test_barge_in_full_follow_up_turn_succeeds_after_cancellation():
 @pytest.mark.anyio
 async def test_barge_in_stt_connect_error_and_pending_audio_cap():
     turn = TurnState(turn_id="turn_cap")
-    chunk = b"\x00\x01" * 16_000  # 32,000 bytes
-    for _ in range(12):  # 384,000 bytes > 256,000 cap
-        turn.buffer_pending_stt(chunk)
-    assert turn.pending_stt_bytes <= settings.turn_max_audio_bytes
+    chunk_size = 32_000  # 1s @ 16kHz PCM16LE
+    max_chunks = settings.stt_pending_max_bytes // chunk_size
+    first_chunk = b"\xaa\xbb" * (chunk_size // 2)
+    assert turn.buffer_pending_stt(first_chunk) is True
+    for i in range(1, max_chunks):
+        chunk = bytes([i % 256, 0x01]) * (chunk_size // 2)
+        assert turn.buffer_pending_stt(chunk) is True
+    assert turn.pending_stt_bytes <= settings.stt_pending_max_bytes
+    # Vượt trần phải trả False và giữ nguyên khung đầu tiên thay vì cắt bỏ
+    overflow_chunk = b"\xff\xee" * (chunk_size // 2)
+    assert turn.buffer_pending_stt(overflow_chunk) is False
+    assert turn.pending_stt_audio[0] == first_chunk
+    assert turn.pending_stt_bytes == max_chunks * chunk_size
 
     session, events, _ = _make_recording_session("sess_barge_overload")
 
@@ -2373,6 +2382,156 @@ async def test_handle_ws_message_does_not_swallow_internal_json_decode_error():
     with pytest.raises(json_mod.JSONDecodeError):
         await main._handle_ws_message(session, {"text": '{"type": "turn.start"}'})
     assert events == []
+
+
+@pytest.mark.anyio
+async def test_handle_audio_frame_pending_stt_overflow_fails_turn():
+    """Tràn bộ đệm chờ STT phải báo lỗi `STT_BUFFER_OVERFLOW` và hủy task connect thay vì cắt mất đầu câu."""
+    session, events, _ = _make_recording_session("sess_pending_overflow")
+    connect_started = asyncio.Event()
+    connect_cancelled = False
+    connect_gate = asyncio.Event()
+
+    async def slow_connect(_sid: str, _tid: str):
+        nonlocal connect_cancelled
+        connect_started.set()
+        try:
+            await connect_gate.wait()
+        except asyncio.CancelledError:
+            connect_cancelled = True
+            raise
+
+    orig_connect = services.STTClient.connect
+    orig_pending_cap = settings.stt_pending_max_audio_bytes
+    services.STTClient.connect = slow_connect  # type: ignore
+    object.__setattr__(settings, "stt_pending_max_audio_bytes", 6400)
+    try:
+        await session.start_turn()
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+        connect_task = session.current_turn.stt_connect_task if session.current_turn else None
+        assert connect_task is not None
+        frame = b"\x01\x02" * 1600  # 3200 bytes
+        await session.handle_audio_frame(frame)
+        await session.handle_audio_frame(frame)
+        assert session.current_turn is not None
+        assert session.current_turn.pending_stt_bytes == 6400
+        assert session.state == VoiceState.LISTENING
+
+        # Khung thứ 3 làm tràn 6400 bytes -> fail turn tường minh
+        await session.handle_audio_frame(frame)
+        await session.handle_audio_frame(frame)
+
+        assert session.state == VoiceState.ERROR
+        assert connect_cancelled is True
+        assert connect_task.cancelled() is True
+        err_events = [e for e in events if e.get("type") == "session.error"]
+        assert len(err_events) == 1
+        assert err_events[0].get("code") == "STT_BUFFER_OVERFLOW"
+    finally:
+        connect_gate.set()
+        await session.close()
+        services.STTClient.connect = orig_connect  # type: ignore
+        object.__setattr__(settings, "stt_pending_max_audio_bytes", orig_pending_cap)
+
+
+class _FakeConnectWS:
+    """WebSocket giả phục vụ test deadline `STTClient.connect`."""
+
+    def __init__(self, payload: str | None = None, delay: float = 5.0) -> None:
+        self._payload = payload
+        self._delay = delay
+        self._sent = False
+
+    async def send(self, _data: Any) -> None:
+        pass
+
+    async def close(self, **_kwargs: Any) -> None:
+        pass
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if self._sent:
+            raise StopAsyncIteration
+        self._sent = True
+        await asyncio.sleep(self._delay)
+        if self._payload is None:
+            raise StopAsyncIteration
+        return self._payload
+
+
+@pytest.mark.anyio
+async def test_stt_connect_respects_total_deadline_across_retries():
+    """`STTClient.connect` giới hạn tổng thời gian handshake + retry theo `stt_connect_timeout`."""
+    orig_ws_connect = services.websockets.connect
+    orig_timeout = settings.stt_connect_timeout
+    orig_retries = settings.stt_max_retries
+    object.__setattr__(settings, "stt_connect_timeout", 0.25)
+    object.__setattr__(settings, "stt_max_retries", 2)
+    try:
+        # Case 1: WebSocket treo không gửi `ready` -> không lặp lại full timeout cho mỗi retry
+        attempts_1 = 0
+
+        async def fake_hang_connect(*_args, **_kwargs):
+            nonlocal attempts_1
+            attempts_1 += 1
+            return _FakeConnectWS(payload=None, delay=5.0)
+
+        services.websockets.connect = fake_hang_connect  # type: ignore
+        t0 = time.monotonic()
+        with pytest.raises(services.STTError) as exc_info:
+            await services.STTClient.connect("s_hang", "t_hang")
+        assert exc_info.value.code == "STT_CONNECT_FAILED"
+        assert attempts_1 == 1
+        assert (time.monotonic() - t0) < 0.6
+
+        # Case 2: Server trả OVERLOADED nhưng backoff (0.5s) vượt deadline còn lại (~0.2s) -> dừng ngay và giữ mã gốc
+        attempts_2 = 0
+
+        async def fake_overloaded_connect(*_args, **_kwargs):
+            nonlocal attempts_2
+            attempts_2 += 1
+            return _FakeConnectWS(
+                payload='{"type": "error", "error_code": "OVERLOADED", "message": "busy"}',
+                delay=0.05,
+            )
+
+        services.websockets.connect = fake_overloaded_connect  # type: ignore
+        t1 = time.monotonic()
+        with pytest.raises(services.STTError) as exc_info_2:
+            await services.STTClient.connect("s_ovl", "t_ovl")
+        assert exc_info_2.value.code == "OVERLOADED"
+        assert attempts_2 == 1
+        assert (time.monotonic() - t1) < 0.4
+    finally:
+        services.websockets.connect = orig_ws_connect
+        object.__setattr__(settings, "stt_connect_timeout", orig_timeout)
+        object.__setattr__(settings, "stt_max_retries", orig_retries)
+
+
+@pytest.mark.anyio
+async def test_fail_turn_concurrent_calls_emit_single_error():
+    """Hai lời gọi `_fail_turn` đồng thời trên cùng một turn chỉ được phát đúng 1 sự kiện `session.error`."""
+    session, events, _ = _make_recording_session("sess_fail_once")
+
+    class SlowCloseSTT:
+        async def close(self) -> None:
+            await asyncio.sleep(0.02)
+
+    session.state = VoiceState.LISTENING
+    session.current_turn = TurnState(turn_id="turn_c", stt_client=SlowCloseSTT())  # type: ignore
+    try:
+        await asyncio.gather(
+            session._fail_turn("ERR_1", "Lỗi 1", turn_id="turn_c"),
+            session._fail_turn("ERR_2", "Lỗi 2", turn_id="turn_c"),
+        )
+        assert session.state == VoiceState.ERROR
+        err_events = [e for e in events if e.get("type") == "session.error"]
+        assert len(err_events) == 1
+        assert err_events[0].get("code") == "ERR_1"
+    finally:
+        await session.close()
 
 
 

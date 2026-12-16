@@ -101,7 +101,8 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `STT_SAMPLE_RATE`            | `16000`                                                      | Tần số lấy mẫu âm thanh đầu vào cho STT (Hz)                  |
 | `STT_VAD`                    | `silero`                                                     | Cơ chế VAD phía STT server                                    |
 | `STT_MAX_RETRIES`            | `2`                                                          | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm        |
-| `STT_CONNECT_TIMEOUT`        | `10.0`                                                       | Timeout (giây) chờ handshake `ready` từ STT                   |
+| `STT_CONNECT_TIMEOUT`        | `10.0`                                                       | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry |
+| `STT_PENDING_MAX_AUDIO_BYTES`| `0`                                                          | Trần FIFO PCM đệm chờ STT bắt tay (`0` = tự tính theo `STT_CONNECT_TIMEOUT` + 2s dư pre-roll) |
 | `STT_FINISH_TIMEOUT`         | `5.0`                                                        | Timeout (giây) chờ gói `final` sau khi gửi `finish`           |
 | `STT_MAX_DURATION_SECONDS`   | `600`                                                        | Thời lượng tối đa (giây) cho một turn STT                     |
 | `TTS_BASE_URL`               | `https://ai.vnpost.vn/zero-tts`                              | Base URL dịch vụ Zero-TTS                                     |

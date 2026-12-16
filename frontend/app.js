@@ -20,6 +20,7 @@
         "MODEL_INFERENCE_FAILED",
         "STT_TIMEOUT",
         "STT_CONNECT_FAILED",
+        "STT_BUFFER_OVERFLOW",
         "STT_SEND_ERROR",
         "STT_FORWARD_ERROR",
         "STT_ERROR",

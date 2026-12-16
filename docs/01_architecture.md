@@ -61,7 +61,7 @@ flowchart TD
     IT1 --> IT2["Đóng turn cũ, emit playback.stop\nset_state(LISTENING) -> _connect_stt()"]
 
     Switch -- "turn.finish" --> FinishTurn["finish_turn(turn_id, require_turn_id=True)"]
-    FinishTurn --> FT1["Hủy stt_connect_task nếu đang bắt tay\nchuyển quyền sở hữu stt_client -> set_state(THINKING)"]
+    FinishTurn --> FT1["Nếu đang bắt tay STT: đặt finish_requested=True giữ nguyên FIFO\nNgược lại: chuyển quyền sở hữu stt_client -> set_state(THINKING)"]
     FT1 --> FT2["_spawn_task(_process_turn, response=True)"]
 
     Switch -- "playback.done" --> PlaybackDone["Khớp turn_id & state == SPEAKING"]
@@ -86,7 +86,7 @@ flowchart TD
     Check -- "Đúng" --> BufST["1. buffer_audio(pcm_data)\n(đệm vòng tối đa ~8s cho Smart Turn)"]
 
     BufST --> Connecting{"turn.stt_connecting?"}
-    Connecting -- "Có (sau barge-in)" --> Pending["buffer_pending_stt(pcm_data)\n(đệm FIFO chờ STT sẵn sàng)"]
+    Connecting -- "Có (turn.start / barge-in)" --> Pending["buffer_pending_stt(pcm_data)\n(đệm FIFO chờ STT; tràn -> _fail_turn('STT_BUFFER_OVERFLOW'))"]
     Connecting -- "Không" --> SendSTT["2. stt_client.send_audio(pcm_data)"]
 
     SendSTT --> Timeout{"3. is_silence_timeout()?"}

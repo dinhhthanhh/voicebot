@@ -79,6 +79,7 @@ class TurnState:
     stt_client: services.STTClient | None = None                                  # Kết nối Qwen3-ASR phục vụ pha LISTENING
     stt_connecting: bool = False                                                  # Đang bắt tay STT ở nền, tạm đệm FIFO audio
     finish_requested: bool = False                                                # Người dùng đã bấm kết thúc lượt trong lúc STT đang bắt tay/xả FIFO
+    failed: bool = False                                                          # Cờ chặn `_fail_turn` phát trùng `session.error` trên cùng turn
     has_speech: bool = False                                                      # Đã ghi nhận tiếng nói thật trong lượt hay chưa
     is_vad_speaking: bool = False                                                 # Cờ báo người dùng đang nói theo sự kiện VAD
     started_at: float = field(default_factory=time.monotonic)                     # Mốc monotonic bắt đầu lượt nghe
@@ -93,21 +94,20 @@ class TurnState:
     no_speech_task: asyncio.Task[Any] | None = field(default=None, repr=False)    # Task watchdog giới hạn chờ tiếng nói đầu vào
     stt_connect_task: asyncio.Task[Any] | None = field(default=None, repr=False)  # Task mở kết nối STT và xả FIFO ở nền
 
-    def _append_capped(self, buf: deque[bytes], total: int, pcm: bytes) -> int:
-        """Thêm khối PCM vào cuối hàng đợi O(1) và cắt phần đầu nếu vượt `turn_max_audio_bytes`."""
-        buf.append(pcm)
-        total += len(pcm)
-        while total > settings.turn_max_audio_bytes and buf:
-            total -= len(buf.popleft())
-        return total
-
     def buffer_audio(self, pcm: bytes) -> None:
-        """Đệm PCM vào bộ đệm vòng cho Smart Turn."""
-        self.turn_audio_bytes = self._append_capped(self.turn_audio_buffer, self.turn_audio_bytes, pcm)
+        """Đệm PCM vào bộ đệm vòng cho Smart Turn và cắt phần cũ khi vượt `turn_max_audio_bytes`."""
+        self.turn_audio_buffer.append(pcm)
+        self.turn_audio_bytes += len(pcm)
+        while self.turn_audio_bytes > settings.turn_max_audio_bytes and self.turn_audio_buffer:
+            self.turn_audio_bytes -= len(self.turn_audio_buffer.popleft())
 
-    def buffer_pending_stt(self, pcm: bytes) -> None:
-        """Đệm FIFO PCM (bao gồm pre-roll) trong lúc kết nối STT đang khởi tạo."""
-        self.pending_stt_bytes = self._append_capped(self.pending_stt_audio, self.pending_stt_bytes, pcm)
+    def buffer_pending_stt(self, pcm: bytes) -> bool:
+        """Đệm FIFO PCM (bao gồm pre-roll) khi STT đang bắt tay; trả `False` nếu vượt trần thay vì cắt đầu câu."""
+        if self.pending_stt_bytes + len(pcm) > settings.stt_pending_max_bytes:
+            return False
+        self.pending_stt_audio.append(pcm)
+        self.pending_stt_bytes += len(pcm)
+        return True
 
     def get_audio(self) -> bytes:
         """Ghép các khối PCM đang đệm thành một chuỗi byte liên tục cho Smart Turn."""
@@ -124,6 +124,11 @@ class TurnState:
         if task and not task.done() and task is not _cur_task():
             task.cancel()
         setattr(self, attr, None)
+
+    def clear_current_task(self, attr: str) -> None:
+        """Xóa tham chiếu task `attr` trên turn nếu đang khớp với task hiện tại."""
+        if getattr(self, attr) is _cur_task():
+            setattr(self, attr, None)
 
     def clear(self) -> None:
         """Hủy các task nền của pha nghe, reset trạng thái VAD và xóa bộ đệm âm thanh."""
@@ -277,16 +282,25 @@ class VoiceSession:
         if not response_only:
             self.response_tasks.difference_update(t for t in list(self.response_tasks) if t.done())
 
+    async def _replace_turn(
+        self, new_turn: TurnState | None = None, *, response_only: bool = False
+    ) -> str | None:
+        """Thay `current_turn`, hủy task liên quan và đóng sạch turn cũ; trả về `old_turn_id`."""
+        old_turn = self.current_turn
+        old_turn_id = old_turn.turn_id if old_turn else None
+        self.current_turn = new_turn
+        await self.cancel_tasks(response_only=response_only)
+        if old_turn:
+            await old_turn.close()
+        return old_turn_id
+
     async def close(self) -> None:
         """Đóng toàn bộ phiên thoại và giải phóng tài nguyên (chạy tối đa 1 lần)."""
         if self._cleanup_done:
             return
         self.closed = True
         self._cleanup_done = True
-        turn, self.current_turn = self.current_turn, None
-        await self.cancel_tasks()
-        if turn:
-            await turn.close()
+        await self._replace_turn()
         self.history.clear()
 
     def add_history(self, role: str, content: str) -> None:
@@ -332,11 +346,16 @@ class VoiceSession:
         """Dừng phát loa (nếu cần), xả queue, báo `session.error` và đưa phiên về `ERROR`."""
         if self.state == VoiceState.ERROR or (turn_id and not self.is_active_turn(turn_id)):
             return
+        turn = self.current_turn
+        if turn is not None:
+            if turn.failed:
+                return
+            turn.failed = True
         if queue is not None:
             _drain_queue(queue)
         # Chỉ đóng tài nguyên bên trong turn và giữ nguyên `current_turn` để `voice.state` còn mang `turn_id`
-        if self.current_turn:
-            await self.current_turn.close()
+        if turn:
+            await turn.close()
         tid = turn_id or self.current_turn_id
         active_only = bool(turn_id)
         if stop_playback and tid:
@@ -564,8 +583,8 @@ class VoiceSession:
         except Exception:
             logger.exception("Smart Turn error: %s", turn_id)
         finally:
-            if self.current_turn and self.current_turn.smart_turn_task is _cur_task():
-                self.current_turn.smart_turn_task = None
+            if self.current_turn:
+                self.current_turn.clear_current_task("smart_turn_task")
 
     async def _watch_no_speech_timeout(self, turn_id: str) -> None:
         """Hủy lượt nghe nếu người dùng hoàn toàn im lặng vượt quá `turn_no_speech_timeout_seconds`."""
@@ -581,8 +600,8 @@ class VoiceSession:
                 logger.info("Hết thời gian chờ giọng nói đầu vào turn [%s], đưa về IDLE.", turn_id)
                 await self.cancel_turn(turn_id)
         finally:
-            if self.current_turn and self.current_turn.no_speech_task is _cur_task():
-                self.current_turn.no_speech_task = None
+            if self.current_turn:
+                self.current_turn.clear_current_task("no_speech_task")
 
     async def _handle_vad(self, turn_id: str, vad_state: str) -> None:
         """Cập nhật trạng thái đang nói (`speech_started` / `speech_ended`) để bật hoặc hủy Smart Turn."""
@@ -639,8 +658,8 @@ class VoiceSession:
             if self.is_active_turn(turn_id) and self.state == VoiceState.LISTENING:
                 await self._fail_turn(code, str(exc), turn_id=turn_id)
         finally:
-            if self.current_turn and self.current_turn.stt_forward_task is _cur_task():
-                self.current_turn.stt_forward_task = None
+            if self.current_turn:
+                self.current_turn.clear_current_task("stt_forward_task")
 
     def is_silence_timeout(self) -> bool:
         """Kiểm tra hết thời gian chờ giọng nói đầu vào hoặc đã ngừng nói quá ngưỡng fallback."""
@@ -675,7 +694,17 @@ class VoiceSession:
         if services.smart_turn_detector.is_ready:
             turn.buffer_audio(pcm_data)
         if turn.stt_connecting:
-            turn.buffer_pending_stt(pcm_data)
+            if not turn.buffer_pending_stt(pcm_data):
+                logger.error(
+                    "Bộ đệm chờ STT vượt giới hạn (%d bytes) turn [%s].",
+                    settings.stt_pending_max_bytes,
+                    turn.turn_id,
+                )
+                await self._fail_turn(
+                    "STT_BUFFER_OVERFLOW",
+                    "Kết nối nhận dạng giọng nói quá chậm khiến bộ đệm âm thanh bị đầy, vui lòng thử lại.",
+                    turn_id=turn.turn_id,
+                )
             return
         if turn.stt_client and turn.stt_client.is_active:
             try:
@@ -699,13 +728,17 @@ class VoiceSession:
     # -------------------------------------------------------------------------
     # F. Điều khiển vòng đời Turn, Barge-in & Tiếp nhận Event WebSocket
     # -------------------------------------------------------------------------
+    def _can_flush_stt(self, turn: TurnState) -> bool:
+        """Kiểm tra `turn` còn hợp lệ để tiếp tục xả FIFO audio sang kết nối STT mới."""
+        can_flush = self.state == VoiceState.LISTENING or (
+            self.state == VoiceState.THINKING and turn.finish_requested
+        )
+        return self.is_active_turn(turn.turn_id) and can_flush
+
     async def _flush_stt_queue(self, turn: TurnState, stt: services.STTClient) -> bool:
         """Gắn listener STT và xả toàn bộ bộ đệm FIFO pre-roll; trả `True` khi bàn giao xong."""
         async with self.turn_lock:
-            can_flush = self.state == VoiceState.LISTENING or (
-                self.state == VoiceState.THINKING and turn.finish_requested
-            )
-            if not self.is_active_turn(turn.turn_id) or not can_flush:
+            if not self._can_flush_stt(turn):
                 return False
             if not turn.finish_requested:
                 turn.started_at = time.monotonic()
@@ -714,10 +747,7 @@ class VoiceSession:
 
         while True:
             async with self.turn_lock:
-                can_flush = self.state == VoiceState.LISTENING or (
-                    self.state == VoiceState.THINKING and turn.finish_requested
-                )
-                if not self.is_active_turn(turn.turn_id) or not can_flush:
+                if not self._can_flush_stt(turn):
                     return False
                 if not turn.pending_stt_audio:
                     if turn.finish_requested:
@@ -749,20 +779,13 @@ class VoiceSession:
             if stt and not attached:
                 with contextlib.suppress(Exception):
                     await stt.close()
-            if self.current_turn is turn and turn.stt_connect_task is _cur_task():
-                turn.stt_connect_task = None
+            turn.clear_current_task("stt_connect_task")
 
     async def _open_listening_turn(self, *, cancel_all: bool, emit_stop_playback: bool = False) -> None:
         """Khởi tạo lượt nghe mới ở trạng thái `LISTENING` ngay lập tức và mở STT ở nền kèm đệm FIFO."""
-        old_turn = self.current_turn
-        old_turn_id = old_turn.turn_id if old_turn else None
         new_turn = TurnState(turn_id=f"turn_{uuid.uuid4().hex[:8]}", stt_connecting=True)
-        self.current_turn = new_turn
-
         # Barge-in chỉ hủy `response_tasks` (LLM/TTS/fallback); `start_turn` hủy toàn bộ `active_tasks`
-        await self.cancel_tasks(response_only=not cancel_all)
-        if old_turn:
-            await old_turn.close()
+        old_turn_id = await self._replace_turn(new_turn, response_only=not cancel_all)
         if self.closed:
             self.current_turn = None
             return
@@ -819,12 +842,7 @@ class VoiceSession:
         async with self.turn_lock:
             if not self.is_active_turn(turn_id, allow_empty=True):
                 return
-            old_turn = self.current_turn
-            old_turn_id = old_turn.turn_id if old_turn else None
-            self.current_turn = None
-            await self.cancel_tasks()
-            if old_turn:
-                await old_turn.close()
+            old_turn_id = await self._replace_turn()
             await self.emit_event("playback.stop", turn_id=old_turn_id)
             await self.set_state(VoiceState.IDLE, force=True)
 

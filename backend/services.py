@@ -75,6 +75,16 @@ class TTSError(ServiceError):
 # =============================================================================
 # 2. STT Client Adapter (Qwen3-ASR WebSocket)
 # =============================================================================
+_RETRYABLE_STT_CONNECT_CODES = frozenset({"OVERLOADED", "QUEUE_TIMEOUT", "CONNECTION_CLOSED"})
+
+
+def _should_retry_stt_connect(exc: Exception, attempt: int, retries: int) -> bool:
+    """Chỉ retry các lỗi tạm thời khi vẫn còn lượt thử."""
+    if attempt >= retries:
+        return False
+    return not isinstance(exc, STTError) or exc.code in _RETRYABLE_STT_CONNECT_CODES
+
+
 class STTClient:
     """Quản lý vòng đời một phiên WebSocket streaming tới máy chủ STT Qwen3-ASR."""
 
@@ -167,6 +177,7 @@ class STTClient:
         self._closed = True
         self.is_active = False
         self.is_done.set()
+        self.is_ready.set()
 
         current_task = asyncio.current_task()
 
@@ -185,24 +196,20 @@ class STTClient:
                 await ws.close(code=1000, reason="Turn closed")
 
     @classmethod
-    async def connect(cls, session_id: str, turn_id: str) -> STTClient:
-        """Mở kết nối STT mới tới Qwen3-ASR, hỗ trợ retry theo exponential backoff khi quá tải."""
-        req_id = str(uuid.uuid4())
-        retries = settings.stt_max_retries
-        last_error: Exception | None = None
-
-        for attempt in range(retries + 1):
-            client = cls(
-                session_id=session_id,
-                turn_id=turn_id,
-                # Gắn thêm chỉ số lần thử để server STT phân biệt từng request retry
-                request_id=f"{req_id}_{attempt}" if attempt > 0 else req_id,
-            )
-            try:
+    async def _connect_once(
+        cls, session_id: str, turn_id: str, request_id: str, deadline: float
+    ) -> STTClient:
+        """Thực hiện đúng 1 lần bắt tay WebSocket STT và chờ `ready` trong phần thời gian còn lại."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Hết thời gian chờ kết nối STT.")
+        client = cls(session_id=session_id, turn_id=turn_id, request_id=request_id)
+        try:
+            async with asyncio.timeout(remaining):
                 client.websocket = await websockets.connect(
                     settings.stt_ws_url,
                     max_size=10 * 1024 * 1024,
-                    open_timeout=settings.stt_connect_timeout,
+                    open_timeout=remaining,
                     close_timeout=2.0,
                 )
                 client.recv_task = asyncio.create_task(client._recv_loop())
@@ -220,25 +227,44 @@ class STTClient:
                         }
                     )
                 )
-                await asyncio.wait_for(client.is_ready.wait(), timeout=settings.stt_connect_timeout)
-                client._raise_if_error("STT_START_FAILED", "Lỗi khởi tạo STT")
-                return client
-            except asyncio.CancelledError:
-                await client.close()
-                raise
-            except Exception as exc:
-                await client.close()
-                # Chỉ retry các lỗi tạm thời (quá tải / nghẽn hàng đợi / rớt khi bắt tay); giữ nguyên STTError ở lần cuối
-                if isinstance(exc, STTError) and (
-                    attempt >= retries or exc.code not in ("OVERLOADED", "QUEUE_TIMEOUT", "CONNECTION_CLOSED")
-                ):
-                    raise
-                last_error = exc
-                if attempt < retries:
-                    await asyncio.sleep(0.5 * (2**attempt))
+                await client.is_ready.wait()
+            client._raise_if_error("STT_START_FAILED", "Lỗi khởi tạo STT")
+            return client
+        except BaseException:
+            await client.close()
+            raise
 
+    @classmethod
+    async def connect(cls, session_id: str, turn_id: str) -> STTClient:
+        """Mở kết nối STT mới tới Qwen3-ASR, hỗ trợ retry theo backoff trong tổng ngân sách `stt_connect_timeout`."""
+        req_id = str(uuid.uuid4())
+        retries = max(0, settings.stt_max_retries)
+        deadline = time.monotonic() + settings.stt_connect_timeout
+        last_error: Exception | None = None
+        attempts = 0
+
+        for attempt in range(retries + 1):
+            attempts = attempt + 1
+            # Gắn thêm chỉ số lần thử để server STT phân biệt từng request retry
+            request_id = f"{req_id}_{attempt}" if attempt > 0 else req_id
+            try:
+                return await cls._connect_once(session_id, turn_id, request_id, deadline)
+            except Exception as exc:
+                if not _should_retry_stt_connect(exc, attempt, retries):
+                    if isinstance(exc, STTError):
+                        raise
+                    last_error = exc
+                    break
+                last_error = exc
+                delay = 0.5 * (2**attempt)
+                if (deadline - time.monotonic()) <= delay:
+                    break
+                await asyncio.sleep(delay)
+
+        if isinstance(last_error, STTError):
+            raise last_error
         raise STTError(
-            f"Không thể kết nối dịch vụ STT sau {retries + 1} lần thử: {last_error}",
+            f"Không thể kết nối dịch vụ STT sau {attempts} lần thử: {last_error}",
             code="STT_CONNECT_FAILED",
         )
 

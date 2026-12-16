@@ -287,6 +287,12 @@
 
         function close() {
             releaseMic();
+            playingSources.clear();
+            playHead = 0;
+            ttsGain = null;
+            ttsOutputConnected = false;
+            aecLoopbackActive = false;
+            workletRegistered = false;
             if (ttsAudioEl) {
                 ttsAudioEl.srcObject = null;
                 ttsAudioEl = null;

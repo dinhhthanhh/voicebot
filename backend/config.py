@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     stt_vad: str = "silero"
     stt_max_retries: int = 2
     stt_connect_timeout: float = 10.0
+    stt_pending_max_audio_bytes: int = 0  # 0 -> tự tính theo stt_connect_timeout + 2s dư pre-roll
     stt_finish_timeout: float = 5.0
     stt_max_duration_seconds: float = 600.0
 
@@ -90,6 +91,15 @@ class Settings(BaseSettings):
         if _PROMPT_FILE.is_file():
             return _PROMPT_FILE.read_text(encoding="utf-8")
         return _FALLBACK_PROMPT
+
+    @property
+    def stt_pending_max_bytes(self) -> int:
+        if self.stt_pending_max_audio_bytes > 0:
+            return self.stt_pending_max_audio_bytes
+        return max(
+            self.turn_max_audio_bytes,
+            int((self.stt_connect_timeout + 2.0) * self.stt_sample_rate * 2),
+        )
 
     @property
     def tts_stream_url(self) -> str:
