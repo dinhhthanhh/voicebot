@@ -17,9 +17,11 @@ env/
 .ruff_cache/
 .mypy_cache/
 .pytest_cache/
+.superpowers/
 
 # Generated output wav files
 data/
+docs/superpowers/
 
 # ONNX model files
 *.onnx
