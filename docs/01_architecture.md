@@ -53,43 +53,40 @@ flowchart TD
     HandleEvent --> Switch{"Loại sự kiện (type)?"}
 
     Switch -- "turn.start" --> StartTurn["start_turn() -> _open_listening_turn()"]
-    StartTurn --> ST1["Tạo TurnState mới (stt_connecting=True)\nHủy task & đóng turn cũ"]
-    ST1 --> ST2["set_state(LISTENING) ngay\nspawn _connect_stt() mở STT nền + _flush_stt_queue()"]
+    StartTurn --> ST1["Tạo TurnState mới (1 audio_queue duy nhất)\n_replace_turn(): hủy active_tasks & dọn turn cũ"]
+    ST1 --> ST2["set_state(LISTENING, force=True)\nspawn _run_stt_turn(new_turn)"]
 
     Switch -- "turn.interrupt" --> Interrupt["interrupt_turn(turn_id)"]
-    Interrupt --> IT1["Thay TurnState mới (stt_connecting=True)\nChỉ hủy response_tasks (LLM/TTS/fallback)"]
-    IT1 --> IT2["Đóng turn cũ, emit playback.stop\nset_state(LISTENING) -> _connect_stt()"]
+    Interrupt --> IT1["Bỏ qua nếu LISTENING / ERROR hoặc lệch turn_id\n_open_listening_turn(emit_stop_playback=True)"]
+    IT1 --> IT2["Hủy active_tasks & dọn turn cũ, emit playback.stop\nset_state(LISTENING) -> _run_stt_turn(new_turn)"]
 
-    Switch -- "turn.finish" --> FinishTurn["finish_turn(turn_id, require_turn_id=True)"]
-    FinishTurn --> FT1["Nếu đang bắt tay STT: đặt finish_requested=True giữ nguyên FIFO\nNgược lại: chuyển quyền sở hữu stt_client -> set_state(THINKING)"]
-    FT1 --> FT2["_spawn_task(_process_turn, response=True)"]
+    Switch -- "turn.finish" --> FinishTurn["finish_turn(turn_id)"]
+    FinishTurn --> FT1["Kiểm tra is_active_turn(turn_id),\nstate == LISTENING và not turn.finishing"]
+    FT1 --> FT2["Đặt turn.finishing=True, cancel_watchers()\nset_state(THINKING) -> audio_queue.put_nowait(None)"]
 
-    Switch -- "playback.done" --> PlaybackDone["Khớp turn_id & state == SPEAKING"]
+    Switch -- "playback.done" --> PlaybackDone["is_active_turn(turn_id) & state == SPEAKING"]
     PlaybackDone --> SetIdle["set_state(IDLE)"]
 
     Switch -- "session.cancel" --> Cancel["cancel_turn(turn_id)"]
-    Cancel --> Can1["Đóng turn & cancel_tasks()\nemit playback.stop -> set_state(IDLE, force=True)"]
+    Cancel --> Can1["_replace_turn(): hủy active_tasks & dọn turn\nemit playback.stop -> set_state(IDLE, force=True)"]
 ```
 
 ### B. Data Plane (Binary PCM 16 kHz từ Micro)
 
-`VoiceSession.handle_audio_frame(pcm_data)` chỉ nhận frame khi `state == LISTENING` và kiểm tra độ dài byte chẵn (`INVALID_AUDIO_FORMAT` nếu lẻ):
+`VoiceSession.handle_audio_frame(pcm_data)` chỉ nhận frame khi `state == LISTENING`, `not turn.finishing` và có ít nhất 2 byte (tự căn chẵn `len(pcm_data) & ~1`):
 
 ```mermaid
 flowchart TD
     Micro["MicProcessor (mic-processor.js)"] -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
     WS -- "message['bytes']" --> AudioFrame["handle_audio_frame(pcm_data) (voice.py)"]
 
-    AudioFrame --> Check{"State == LISTENING\nvà byte chẵn?"}
-    Check -- "Sai (ngoài LISTENING)" --> Drop["Bỏ qua"]
-    Check -- "Byte lẻ" --> Fail[" _fail_turn('INVALID_AUDIO_FORMAT')"]
-    Check -- "Đúng" --> BufST["1. buffer_audio(pcm_data)\n(đệm vòng tối đa ~8s cho Smart Turn)"]
+    AudioFrame --> Check{"State == LISTENING,\nnot finishing & >= 2 bytes?"}
+    Check -- "Không" --> Drop["Bỏ qua"]
+    Check -- "Đúng (căn chẵn 2 byte)" --> BufST["1. turn.buffer_audio(pcm)\n(đệm vòng tối đa ~8s cho Smart Turn)"]
 
-    BufST --> Connecting{"turn.stt_connecting?"}
-    Connecting -- "Có (turn.start / barge-in)" --> Pending["buffer_pending_stt(pcm_data)\n(đệm FIFO chờ STT; tràn -> _fail_turn('STT_BUFFER_OVERFLOW'))"]
-    Connecting -- "Không" --> SendSTT["2. stt_client.send_audio(pcm_data)"]
+    BufST --> QueuePCM["2. turn.audio_queue.put_nowait(pcm)\n(FIFO tối đa MAX_AUDIO_QUEUE_FRAMES = 300;\n_run_stt_turn đọc tuần tự -> stt.send_audio)"]
 
-    SendSTT --> Timeout{"3. is_silence_timeout()?"}
+    QueuePCM --> Timeout{"3. turn.stt_ready và\nis_silence_timeout()?"}
     Timeout -- "Không có speech >= 12s" --> CancelIdle["cancel_turn() -> IDLE"]
     Timeout -- "Đã ngừng nói >= fallback" --> FinishFallback["finish_turn() -> THINKING"]
 ```
@@ -109,15 +106,15 @@ flowchart TD
     VadEnd --> STLoop["Kiểm tra theo lịch 0.3s, +0.7s, +1.0s\nsmart_turn_detector.predict(turn.get_audio())"]
     STLoop -- "prob >= 0.70" --> FinishST["finish_turn()"]
     STLoop -- "prob < 0.70" --> KeepListening["Tiếp tục nghe / chờ fallback"]
-    EventType -- "error" --> STTErr["_fail_turn() -> session.error + ERROR"]
+    EventType -- "error" --> STTErr["_fail_from_exc() -> session.error + ERROR"]
 ```
 
 ### D. Pipeline trả lời song song (LLM → TTS)
 
 ```mermaid
 flowchart TD
-    FT["finish_turn()"] --> PT["_process_turn()"]
-    PT --> Resolve["_finish_stt() -> emit transcript.final"]
+    FT["finish_turn() đẩy None vào audio_queue"] --> RunSTT["_run_stt_turn() thoát vòng lặp send_audio"]
+    RunSTT --> Resolve["_finish_stt() -> đóng STT -> _respond()\nemit transcript.final"]
     Resolve --> Filter{"Rỗng hoặc is_filler?"}
     Filter -- "Có" --> Prompt["_speak_prompt() (bỏ qua LLM)"]
     Filter -- "Không" --> TG["_run_pipeline() (asyncio.TaskGroup fail-fast)"]
@@ -138,7 +135,7 @@ flowchart TD
 - **Không chịu trách nhiệm:** Không serve static frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
 
 ### 3.2 `backend/voice.py` -- Voice Session & Turn Orchestrator
-- **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối STT → Smart Turn → LLM → TTS, xử lý Barge-in (`interrupt_turn`) và bộ đệm FIFO chờ STT, tách riêng `response_tasks` khỏi `active_tasks` để hủy đúng tác vụ phản hồi, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
+- **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối luồng tuyến tính trên một hàng đợi `TurnState.audio_queue` duy nhất (`_run_stt_turn` → Smart Turn → `_finish_stt` → `_respond` → LLM/TTS), xử lý Barge-in (`interrupt_turn`) giữ trọn FIFO pre-roll 400 ms, quản lý toàn bộ tác vụ nền qua tập `active_tasks` duy nhất, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
 - **Không chịu trách nhiệm:** Không tự xử lý chi tiết HTTP/WebSocket transport của provider bên ngoài, không xử lý audio/UI trình duyệt.
 
 ### 3.3 `backend/services.py` -- Service Adapters
@@ -155,7 +152,7 @@ class STTClient:
 
 async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]: ...
 
-async def tts_stream(text: str) -> AsyncIterator[bytes]: ...
+async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]: ...
 
 class SmartTurnDetector:
     def load_model(self) -> None: ...
@@ -181,7 +178,7 @@ class SmartTurnDetector:
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
 - `audio.js`: Đóng gói lớp Web Audio (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), giao tiếp với `AudioWorkletNode`, `flush`/`stopPlayback`/`playPcm`.
-- `app.js`: Kết nối WebSocket (`resolveWsUrl()`), điều phối DOM, nhận sự kiện từ `audio.js` để kích hoạt Barge-in tức thì và lọc các sự kiện thuộc `turn_id` cũ.
+- `app.js`: Kết nối WebSocket (`resolveWsUrl()`), điều phối DOM, nhận sự kiện từ `audio.js` để kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua hai biến trạng thái `ignoredTurnId` và `waitingForListening`.
 - `mic-processor.js`: `AudioWorkletProcessor` chạy trên audio thread, resample 16 kHz PCM16LE, giám sát Speech Onset (ngưỡng nền thích ứng + dải thoại 300–3400 Hz + ZCR + tham chiếu TTS ở Input 1) và duy trì ring buffer pre-roll 400 ms.
 
 ## 4. Quản lý Session và Turn
@@ -195,7 +192,6 @@ VoiceSession:
     history: list[dict[str, str]]
     current_turn: TurnState | None
     active_tasks: set[asyncio.Task[Any]]
-    response_tasks: set[asyncio.Task[Any]]
     closed: bool
 ```
 
@@ -214,7 +210,7 @@ VoiceSession:
 
 Các trạng thái công khai của `VoiceState`:
 - `idle`: rảnh, chưa thu âm/xử lý.
-- `listening`: đang thu âm và đẩy PCM sang STT (hoặc đang đệm FIFO chờ STT bắt tay sau Barge-in).
+- `listening`: đang thu âm, xếp PCM vào `turn.audio_queue` (kể cả trong lúc chờ STT bắt tay) và gửi tuần tự sang STT qua `_run_stt_turn`.
 - `thinking`: đã chốt lượt nghe, đang chờ `stt.finish()` và sinh câu trả lời từ LLM.
 - `speaking`: đang stream và phát audio TTS.
 - `error`: gặp lỗi cần hiển thị (khóa trạng thái cho đến khi `start_turn` / `cancel_turn` với `force=True`).
@@ -224,4 +220,4 @@ Backend là nguồn chân lý duy nhất cho `VoiceState`; frontend cập nhật
 ## 6. Định dạng âm thanh nội bộ
 
 - **Đầu vào STT:** Binary PCM signed 16-bit little-endian (`pcm_s16le`), mono, `16,000 Hz`, khung 100 ms (`3200` bytes), độ dài luôn chẵn byte.
-- **Đầu ra TTS:** Zero-TTS trả stream WAV (thường `48,000 Hz`, `pcm_s16le`, mono). `services.tts_stream` tự động bóc RIFF/WAVE header, đọc `sample_rate` thực tế từ chunk `fmt ` qua `_parse_wav_header()` và căn chẵn bội số 2 byte qua `_process_tts_chunk()` trước khi gửi raw PCM về frontend.
+- **Đầu ra TTS:** Zero-TTS trả stream WAV (thường `48,000 Hz`, `pcm_s16le`, mono). `services.tts_stream(text)` tự động bóc RIFF/WAVE header, đọc `sample_rate` thực tế từ chunk `fmt ` qua `_strip_wav_header()` và giữ `leftover` 1 byte giữa các chunk mạng để yield trực tiếp từng cặp `(pcm_chunk, sample_rate)` raw PCM 16-bit chẵn byte về frontend.

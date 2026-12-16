@@ -20,7 +20,6 @@
         "MODEL_INFERENCE_FAILED",
         "STT_TIMEOUT",
         "STT_CONNECT_FAILED",
-        "STT_BUFFER_OVERFLOW",
         "STT_SEND_ERROR",
         "STT_FORWARD_ERROR",
         "STT_ERROR",
@@ -38,14 +37,11 @@
     // Trạng thái WebSocket, lượt thoại & Barge-in
     let ws = null;
     let currentTurnId = null;      // Lượt thoại hiện hành đã được backend xác nhận
-    let discardedTurnId = null;    // Lượt vừa bị ngắt/hủy để chặn gói cũ đến trễ
-    let interruptedTurnId = null;  // Lượt vừa bị Barge-in (cho phép hiển thị lỗi nếu backend vào ERROR trước)
+    let ignoredTurnId = null;      // Lượt vừa bị ngắt/hủy/thay thế để chặn gói cũ đến trễ
     let serverState = "idle";
     let recording = false;
     let callActive = false;
-    let bargeInPending = false;
-    let turnStartPending = false;
-    let playbackBlocked = false;
+    let waitingForListening = false;
     let pendingChunkMeta = null;
     let awaitingPlaybackEnd = false;
     let autoListenTimer = null;
@@ -83,7 +79,7 @@
         onBargeIn: (preRollPcm, metrics) => handleBargeIn(preRollPcm, metrics),
         onPcm: (pcm, expectingFlush) => {
             const canSend = expectingFlush
-                || (callActive && recording && (bargeInPending || (serverState === "listening" && !audio.isPlaying())));
+                || (callActive && recording && (waitingForListening || (serverState === "listening" && !audio.isPlaying())));
             if (isWsOpen() && canSend) ws.send(pcm);
         },
     });
@@ -111,24 +107,14 @@
     }
 
     function shouldIgnoreEvent(m) {
+        if (m.turn_id && m.turn_id === ignoredTurnId) return true;
         if (m.type === "voice.state") {
-            const isOldTurn = Boolean(m.turn_id && m.turn_id === discardedTurnId);
-            // Cho phép `voice.state("error")` của đúng lượt vừa bị Barge-in hiển thị nếu backend vào ERROR trước
-            if (m.state === "error" && interruptedTurnId && m.turn_id === interruptedTurnId && !turnStartPending) {
-                return false;
-            }
-            if (turnStartPending || bargeInPending) {
-                return m.state !== "listening" || isOldTurn;
-            }
-            return isOldTurn;
+            return waitingForListening && m.state !== "listening" && m.state !== "error";
         }
         if (m.type === "session.error") {
-            if (!m.turn_id) return false; // Lỗi giao thức (vd INVALID_JSON) luôn hiển thị
-            if (turnStartPending) return true;
-            if (interruptedTurnId && m.turn_id === interruptedTurnId) return false;
-            return m.turn_id !== currentTurnId;
+            return Boolean(m.turn_id && currentTurnId && m.turn_id !== currentTurnId);
         }
-        return Boolean(m.turn_id && m.turn_id !== currentTurnId);
+        return !currentTurnId || Boolean(m.turn_id && m.turn_id !== currentTurnId);
     }
 
     function connect() {
@@ -139,15 +125,12 @@
         }
 
         currentTurnId = null;
-        discardedTurnId = null;
-        interruptedTurnId = null;
+        ignoredTurnId = null;
+        waitingForListening = false;
         pendingChunkMeta = null;
-        playbackBlocked = false;
         clearAutoListen();
         audio.cancelFlush();
         serverState = "idle";
-        bargeInPending = false;
-        turnStartPending = false;
 
         const url = resolveWsUrl();
         log(`Đang kết nối tới ${url}...`);
@@ -187,9 +170,7 @@
         if (typeof ev.data !== "string") {
             const meta = pendingChunkMeta;
             pendingChunkMeta = null;
-            if (!meta || bargeInPending || playbackBlocked) return;
-            if (meta.turn_id && meta.turn_id !== currentTurnId) return;
-            log(`Nhận audio chunk #${meta.chunk_id}: ${ev.data.byteLength} bytes`, "bin-in");
+            if (!meta || !currentTurnId || meta.turn_id !== currentTurnId) return;
             audio.playPcm(ev.data);
             return;
         }
@@ -227,13 +208,10 @@
                 if (m.text) botBox.textContent = m.text.trim();
                 break;
             case "assistant.audio.chunk":
-                if (!bargeInPending && !playbackBlocked) {
-                    pendingChunkMeta = m;
-                    audio.setSampleRate(m.sample_rate);
-                }
+                pendingChunkMeta = m;
+                audio.setSampleRate(m.sample_rate);
                 break;
             case "assistant.audio.done":
-                if (playbackBlocked) break;
                 if (audio.isPlaying()) awaitingPlaybackEnd = true;
                 else queueNextTurn(true);
                 break;
@@ -241,8 +219,7 @@
                 stopPlayback();
                 break;
             case "session.error": {
-                bargeInPending = false;
-                turnStartPending = false;
+                waitingForListening = false;
                 const code = m.code ? `[${m.code}] ` : "";
                 const baseMsg = m.message || "Lỗi xử lý phiên.";
                 const hint = m.code && RETRYABLE_ERROR_CODES.has(m.code)
@@ -263,15 +240,12 @@
         else if (m.state === "idle") currentTurnId = null;
 
         if (m.state !== "listening" || (m.turn_id && m.turn_id !== prevTurnId)) audio.cancelFlush();
-        bargeInPending = false;
-        turnStartPending = false;
+        waitingForListening = false;
         recording = false;
 
         if (m.state === "listening") {
             clearAutoListen();
-            discardedTurnId = null;
-            interruptedTurnId = null;
-            playbackBlocked = false;
+            ignoredTurnId = null;
             if (callActive) {
                 recording = true;
                 audio.setMode("streaming");
@@ -280,8 +254,7 @@
             if (callActive) audio.setMode("barge_in", { botSpeaking: m.state === "speaking", keepPreRoll: true });
         } else if (m.state === "error") {
             clearAutoListen();
-            discardedTurnId = null;
-            interruptedTurnId = null;
+            ignoredTurnId = null;
             audio.setMode("idle");
         } else if (m.state === "idle") {
             if (prevState === "thinking" && !audio.isPlaying() && !awaitingPlaybackEnd) {
@@ -296,12 +269,11 @@
     function handleBargeIn(preRollPcm, metrics) {
         const canInterrupt = callActive
             && isWsOpen()
-            && !bargeInPending
-            && !turnStartPending
+            && !waitingForListening
             && (serverState === "thinking" || serverState === "speaking" || audio.isPlaying() || Boolean(autoListenTimer));
         if (!canInterrupt) {
             if (callActive) {
-                if (turnStartPending) audio.setMode("idle");
+                if (waitingForListening && !recording) audio.setMode("idle");
                 else audio.setMode(recording ? "streaming" : "barge_in", {
                     botSpeaking: serverState === "speaking" || audio.isPlaying(),
                     keepPreRoll: false,
@@ -312,10 +284,9 @@
 
         const targetTurnId = currentTurnId;
         audio.cancelFlush();
-        discardedTurnId = targetTurnId;
-        interruptedTurnId = targetTurnId;
+        ignoredTurnId = targetTurnId;
         currentTurnId = null;
-        bargeInPending = true;
+        waitingForListening = true;
         recording = true;
 
         stopPlayback();
@@ -340,29 +311,28 @@
     function stopPlayback() {
         clearAutoListen();
         pendingChunkMeta = null;
-        playbackBlocked = true;
         audio.stopPlayback();
     }
 
     function queueNextTurn(sendPlaybackDone = false) {
         awaitingPlaybackEnd = false;
-        if (sendPlaybackDone && isWsOpen() && currentTurnId && !bargeInPending) {
+        if (sendPlaybackDone && isWsOpen() && currentTurnId && !waitingForListening) {
             sendJson({ type: "playback.done", turn_id: currentTurnId });
         }
-        if (autoListenTimer || !callActive || recording || bargeInPending) return;
+        if (autoListenTimer || !callActive || recording || waitingForListening) return;
         audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: true });
         autoListenTimer = setTimeout(() => {
             autoListenTimer = null;
-            if (callActive && !recording && !bargeInPending && (serverState === "idle" || serverState === "speaking")) {
+            if (callActive && !recording && !waitingForListening && (serverState === "idle" || serverState === "speaking")) {
                 startListeningTurn();
             }
         }, 600);
     }
 
     function refreshState() {
-        btnFinish.disabled = !recording || bargeInPending || !currentTurnId;
+        btnFinish.disabled = !recording || waitingForListening || !currentTurnId;
         if (!isWsOpen()) { stateEl.textContent = "Mất kết nối"; return; }
-        if (bargeInPending) { stateEl.textContent = STATE_LABELS.listening; return; }
+        if (waitingForListening) { stateEl.textContent = STATE_LABELS.listening; return; }
         if (audio.isPlaying() || serverState === "speaking") { stateEl.textContent = STATE_LABELS.speaking; return; }
         if (serverState === "idle" && callActive) { stateEl.textContent = "Chờ nghe tiếp..."; return; }
         stateEl.textContent = STATE_LABELS[serverState] || serverState;
@@ -371,8 +341,8 @@
     function teardownCallState() {
         callActive = false;
         recording = false;
-        bargeInPending = false;
-        turnStartPending = false;
+        waitingForListening = false;
+        currentTurnId = null;
         audio.releaseMic();
         stopPlayback();
         buttonsRow?.classList.remove("in-call");
@@ -381,11 +351,10 @@
     function startListeningTurn() {
         clearAutoListen();
         audio.cancelFlush();
-        discardedTurnId = currentTurnId;
+        ignoredTurnId = currentTurnId;
         currentTurnId = null;
-        interruptedTurnId = null;
-        bargeInPending = false;
-        turnStartPending = true;
+        waitingForListening = true;
+        recording = false;
         audio.setMode("idle");
         sendJson({ type: "turn.start" });
         buttonsRow?.classList.add("in-call");
@@ -414,21 +383,19 @@
     };
 
     btnFinish.onclick = () => {
-        if (!recording || bargeInPending || !currentTurnId) return;
+        if (!recording || waitingForListening || !currentTurnId) return;
         const turnToFinish = currentTurnId;
         recording = false;
         refreshState();
         audio.flush(() => {
-            if (!callActive || currentTurnId !== turnToFinish || serverState !== "listening") return;
+            if (!callActive || waitingForListening || currentTurnId !== turnToFinish || serverState !== "listening") return;
             audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: false });
             sendJson({ type: "turn.finish", turn_id: turnToFinish });
         });
     };
     btnStop.onclick = () => {
         const cancelTurnId = currentTurnId;
-        discardedTurnId = cancelTurnId;
-        currentTurnId = null;
-        interruptedTurnId = null;
+        ignoredTurnId = cancelTurnId;
         teardownCallState();
         sendJson({ type: "session.cancel", turn_id: cancelTurnId });
     };

@@ -41,8 +41,8 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
   - Microphone tiếp tục hoạt động ở chế độ giám sát `barge_in` trong cả trạng thái `thinking`, `speaking` và khoảng chờ giữa các lượt.
   - Bộ phát hiện Speech Onset tại AudioWorklet sử dụng ngưỡng động theo nhiễu nền, tỉ lệ năng lượng dải thoại (300–3400 Hz), ZCR và xác nhận nhiều frame liên tiếp (120–200 ms), kết hợp ring buffer 400 ms (`6400` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
 - **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
-  - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ, gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms và luồng audio mới lên backend.
-  - Backend chỉ hủy các task LLM/TTS của phản hồi cũ (giữ nguyên WebSocket session), tạo `turn_id` mới, mở kết nối Qwen3-ASR mới theo nhu cầu và đệm FIFO audio trong lúc STT bắt tay để không mất âm đầu.
+  - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms cùng luồng audio mới lên backend.
+  - Backend hủy các `active_tasks` của lượt cũ (giữ nguyên WebSocket session và `history` đã lưu), tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất và mở kết nối Qwen3-ASR mới theo nhu cầu trong `_run_stt_turn` để giữ trọn âm đầu FIFO trong lúc STT bắt tay.
   - Vẫn hỗ trợ nút **Dừng nói** (`session.cancel`) thủ công và tự động chuyển sang lượt nghe tiếp theo sau khi bot đọc xong.
 
 ---
@@ -102,9 +102,7 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `STT_VAD`                              | `silero`                                                   | Cơ chế VAD phía STT server                                                                             |
 | `STT_MAX_RETRIES`                      | `2`                                                        | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm                                         |
 | `STT_CONNECT_TIMEOUT`                  | `10.0`                                                     | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry                  |
-| `STT_PENDING_MAX_AUDIO_BYTES`          | `0`                                                        | Trần FIFO PCM đệm chờ STT bắt tay (`0` = tự tính theo `STT_CONNECT_TIMEOUT` + 2s dư pre-roll) |
 | `STT_FINISH_TIMEOUT`                   | `5.0`                                                      | Timeout (giây) chờ gói `final` sau khi gửi `finish`                                               |
-| `STT_MAX_DURATION_SECONDS`             | `600`                                                      | Thời lượng tối đa (giây) cho một turn STT                                                          |
 | `TTS_BASE_URL`                         | `https://ai.vnpost.vn/zero-tts`                            | Base URL dịch vụ Zero-TTS                                                                               |
 | `TTS_STREAM_PATH`                      | `/tts/stream`                                              | Đường dẫn API stream TTS                                                                              |
 | `TTS_VOICE`                            | `maichi`                                                   | Giọng đọc mặc định của Zero-TTS                                                                    |

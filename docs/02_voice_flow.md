@@ -28,18 +28,18 @@ sequenceDiagram
 
     U->>FE: Bấm "Bắt đầu nói" (hoặc tự nghe tiếp lượt sau)
     FE->>FE: audio.ensureReady() -> WebRTC AEC loopback + lọc HP/LP + MicProcessor
-    FE->>GW: {"type": "turn.start"}
+    FE->>GW: Đặt ignoredTurnId, waitingForListening=true -> {"type": "turn.start"}
     GW->>VC: start_turn() -> _open_listening_turn()
-    VC-->>FE: voice.state (state="listening", turn_id) ngay (không chặn WS)
-    VC->>STT: _connect_stt() -> STTClient.connect() + start JSON (đệm FIFO audio trong lúc chờ)
-    STT-->>VC: ready -> _flush_stt_queue() gắn listener & xả FIFO
+    VC-->>FE: voice.state (state="listening", turn_id) ngay (waitingForListening=false)
+    VC->>STT: _run_stt_turn(turn) -> STTClient.connect() + start JSON (PCM mới xếp vào turn.audio_queue)
+    STT-->>VC: ready -> turn.stt_ready=True, bật _forward_stt() & xả tuần tự turn.audio_queue
 
     loop Mỗi 100 ms khi đang nói (chế độ streaming)
         U->>FE: Giọng nói liên tục
         FE->>GW: Binary PCM16LE (16 kHz, 3200 bytes)
         GW->>VC: handle_audio_frame()
-        VC->>VC: turn.buffer_audio() (đệm vòng ~8s cho Smart Turn)
-        VC->>STT: send_audio(pcm)
+        VC->>VC: turn.buffer_audio() (~8s Smart Turn) + turn.audio_queue.put_nowait(pcm)
+        VC->>STT: _run_stt_turn đọc audio_queue -> stt.send_audio(pcm)
         STT-->>VC: partial / vad
         VC-->>FE: transcript.partial
     end
@@ -47,11 +47,11 @@ sequenceDiagram
     STT-->>VC: vad = speech_ended
     VC->>TURN: _run_smart_turn() (0.3s, +0.7s, +1.0s) -> predict(audio)
     TURN-->>VC: prob >= 0.70
-    VC->>VC: finish_turn() -> state="thinking"
+    VC->>VC: finish_turn() -> state="thinking", đẩy sentinel None vào turn.audio_queue
     VC-->>FE: voice.state (state="thinking")
     FE->>FE: Chuyển MicProcessor sang chế độ barge_in (giữ micro chạy)
 
-    VC->>STT: _process_turn() -> stt.finish() -> đóng kết nối STT
+    VC->>STT: _run_stt_turn() gặp None -> _finish_stt() (stt.finish()) -> đóng STT -> _respond()
     STT-->>VC: final transcript
     VC-->>FE: transcript.final
 
@@ -65,16 +65,16 @@ sequenceDiagram
         VC-->>FE: assistant.text.done (commit cặp user/assistant vào history)
     and
         loop Từng câu từ queue
-            VC->>TTS: tts_stream(sentence) (bóc WAV header, căn chẵn 16-bit)
-            TTS-->>VC: PCM 48 kHz chunks
+            VC->>TTS: tts_stream(sentence) (_strip_wav_header + leftover căn chẵn 16-bit)
+            TTS-->>VC: (pcm_chunk, sample_rate)
             VC-->>FE: voice.state("speaking") + [assistant.audio.chunk JSON + Binary PCM]
             FE-->>U: playPcm() lập lịch AudioBufferSourceNode qua AEC loopback
         end
-        VC-->>FE: assistant.audio.done + spawn _fallback()
+        VC-->>FE: assistant.audio.done
     end
 
     FE->>FE: Đợi playingSources rỗng
-    FE->>GW: {"type": "playback.done", "turn_id": "..."}
+    FE->>GW: queueNextTurn(true) -> {"type": "playback.done", "turn_id": "..."}
     GW->>VC: set_state(IDLE)
     FE->>FE: queueNextTurn() (chờ 600 ms ở chế độ barge_in yên lặng rồi turn.start)
 ```
@@ -98,23 +98,23 @@ sequenceDiagram
     WP->>WP: Kiểm tra Speech Onset (ngưỡng động + dải 300-3400 Hz + ZCR + tham chiếu TTS)
     WP->>FE: postMessage("barge_in", preRollPcm 400 ms) & tự chuyển sang "streaming"
 
-    FE->>FE: 1. audio.stopPlayback() (ttsGain=0, mute audioEl, stop mọi AudioBufferSourceNode)
-    FE->>FE: 2. Đánh dấu discardedTurnId=turn_1, bargeInPending=true
+    FE->>FE: 1. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source)
+    FE->>FE: 2. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
     FE->>VC: 3. Gửi JSON {"type": "turn.interrupt", "turn_id": "turn_1"}
     FE->>VC: 4. Gửi ngay preRollPcm (chia khung 3200 B) + tiếp tục stream PCM mới
 
-    VC->>VC: interrupt_turn(): tạo turn_2 (stt_connecting=True)
-    VC->>VC: Chỉ hủy response_tasks (aclose LLM/TTS, đóng turn_1 cũ; giữ WS & history trước đó)
+    VC->>VC: interrupt_turn() -> _open_listening_turn(emit_stop_playback=True)
+    VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS; giữ WS & history)
     VC-->>FE: playback.stop (turn_1) + voice.state("listening", turn_2)
-    VC->>STT: _connect_stt() mở kết nối Qwen3-ASR mới bất đồng bộ
+    VC->>STT: _run_stt_turn(turn_2) mở kết nối Qwen3-ASR mới bất đồng bộ
 
     loop Trong lúc STT đang bắt tay
-        FE->>VC: Binary PCM (pre-roll + âm đầu đang nói)
-        VC->>VC: buffer_audio() (Smart Turn) + buffer_pending_stt() (FIFO)
+        FE->>VC: Binary PCM (pre-roll 400 ms + âm đầu đang nói)
+        VC->>VC: buffer_audio() (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
     end
 
     STT-->>VC: ready
-    VC->>STT: Gắn listener + xả toàn bộ pending_stt_audio theo đúng thứ tự FIFO
+    VC->>STT: Bật _forward_stt() + vòng lặp đọc turn_2.audio_queue gửi tuần tự FIFO lên STT
     Note over VC,STT: Tiếp tục nhận dạng & xử lý câu nói mới bình thường
 ```
 
@@ -132,7 +132,7 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 1. **Tầng 1 — Silero VAD (từ Qwen3-ASR):** Phát `speech_started` (hủy `no_speech_task` và `smart_turn_task`) và `speech_ended` (kích hoạt đánh giá Smart Turn).
 2. **Tầng 2 — Smart Turn v3.2 ONNX (`_run_smart_turn`):** Sau `speech_ended`, chạy dự đoán theo lịch giãn dần **0.3 s → +0.7 s (1.0 s) → +1.0 s (2.0 s)** trên tối đa 8 giây cuối trong `turn_audio_buffer` (timeout suy luận `3.0 s`). Khi xác suất `prob >= 0.70`, tự động gọi `finish_turn()`.
 3. **Tầng 3 — Timeout an toàn (`is_silence_timeout` & `_watch_no_speech_timeout`):**
-   - Hoàn toàn không có tiếng nói sau `turn_no_speech_timeout_seconds` (mặc định `12.0 s`): tự động `cancel_turn()` về `IDLE`.
+   - Sau khi `turn.stt_ready == True`, nếu hoàn toàn không có tiếng nói trong `turn_no_speech_timeout_seconds` (mặc định `12.0 s`): tự động `cancel_turn()` về `IDLE`.
    - Đã có tiếng nói nhưng im lặng vượt `smart_turn_fallback_seconds` (mặc định `5.0 s` khi có Smart Turn) hoặc `no_smart_turn_silence_seconds` (mặc định `1.5 s` khi không nạp được model Smart Turn): tự động `finish_turn()`.
    - Phòng kẹt gói `speech_ended` khi `is_vad_speaking=True`: tự chốt sau `max(8.0, fallback * 2)` giây kể từ mốc tiếng nói/partial gần nhất.
 
@@ -150,7 +150,7 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 
 | Thao tác | Event gửi backend | Hành vi |
 | :--- | :--- | :--- |
-| **Barge-in tự động** (nói đè khi bot `thinking`/`speaking`) | `turn.interrupt` + pre-roll PCM | Cắt loa ngay, chỉ hủy `response_tasks` của lượt cũ, giữ WebSocket & lịch sử cũ, mở lượt STT mới ngay lập tức |
+| **Barge-in tự động** (nói đè khi bot `thinking`/`speaking`) | `turn.interrupt` + pre-roll PCM | Cắt loa ngay, hủy `active_tasks` của lượt cũ, giữ WebSocket & lịch sử cũ, mở `TurnState` mới với `audio_queue` nhận ngay pre-roll |
 | **Gửi** (`btnFinish` khi đang `listening`) | Flush worklet → `turn.finish` | Chốt lượt nghe thủ công, chuyển `thinking` ngay |
 | **Dừng nói** (`btnStop`) | `session.cancel` | Cắt loa, nhả micro (`stop` worklet), hủy toàn bộ `active_tasks`, đóng STT và đưa phiên về `IDLE` |
 | **Hội thoại mới** (`btnReset`) | Đóng WebSocket cũ & mở mới | Dọn toàn bộ `VoiceSession` cũ (`session.close()` xóa sạch `history`), khởi tạo phiên trống mới |
@@ -159,6 +159,6 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 
 ## 7. Quản lý lịch sử & Dọn dẹp tài nguyên
 
-- **Pairwise Commit:** Chỉ ghi cặp `user` + `assistant` vào `session.history` trong `_finalize_llm()` sau khi LLM hoàn tất và lượt vẫn đang active (`not_error=True`). Lượt bị Barge-in, cancel hoặc lỗi không làm hỏng cặp hội thoại.
+- **Pairwise Commit:** Chỉ ghi cặp `user` + `assistant` vào `session.history` trong `_finalize_llm()` sau khi LLM hoàn tất và lượt vẫn đang active (`is_active_turn(turn_id)`). Lượt bị Barge-in, cancel hoặc lỗi không làm hỏng cặp hội thoại.
 - **Đóng stream tức thì:** `_closing_stream()` gọi `aclose()` trực tiếp lên async generator `llm_stream()` và `tts_stream()` ngay khi `break`/`return`/`CancelledError`, tránh rò rỉ kết nối HTTP keep-alive.
-- **Dọn dẹp STT không rò rỉ slot:** `TurnState.cancel_connect()` và `TurnState.close()` đảm bảo hủy xong `stt_connect_task` và đóng `STTClient` trước khi mở kết nối mới; `_process_turn()` luôn đóng `stt` trong `finally`. `VoiceSession.close()` đảm bảo idempotent khi WebSocket ngắt kết nối đột ngột.
+- **Dọn dẹp STT không rò rỉ slot:** `_replace_turn()` và `TurnState.clear()` đảm bảo hủy toàn bộ `active_tasks` (bao gồm `stt_task`), xả `audio_queue` và hủy các watcher trước khi mở lượt mới; `_run_stt_turn()` luôn hủy `forward_task` và gọi `stt.close()` trong khối `finally`. `VoiceSession.close()` đảm bảo idempotent khi WebSocket ngắt kết nối đột ngột.

@@ -30,7 +30,7 @@ tương ứng; frontend phải đọc hai message theo cặp.
   Event              Trường chính         Ý nghĩa
   ------------------ -------------------- ---------------------------------------------
   `turn.start`       --                   Bắt đầu lượt nói mới (backend tự sinh `turn_id` mới)
-  `turn.interrupt`   `turn_id` tùy chọn   Ngắt lượt bot hiện tại khi phát hiện Barge-in (chỉ hủy LLM/TTS cũ, mở lượt nghe mới và đệm FIFO chờ STT)
+  `turn.interrupt`   `turn_id` tùy chọn   Ngắt lượt bot hiện tại khi phát hiện Barge-in (hủy task lượt cũ, mở lượt nghe mới và xếp pre-roll vào `turn.audio_queue`)
   `turn.finish`      `turn_id` bắt buộc   Kết thúc lượt nói của người dùng (khớp `turn_id` hiện tại)
   `playback.done`    `turn_id` bắt buộc   Client đã phát hết audio, chuyển bot từ `speaking` về `idle`
   `session.cancel`   `turn_id` tùy chọn   Hủy lượt hiện tại và dừng gọi (nút Dừng nói)
@@ -120,14 +120,14 @@ Event audio metadata (binary payload kế tiếp là audio chunk):
 }
 ```
 
-**Lưu ý:** Endpoint `/tts/stream` của ZeroTTS trả dữ liệu trong container WAV (`audio/wav`). Adapter `services.tts_stream` tự động bóc RIFF/WAVE header, đọc `sample_rate` thực tế từ chunk `fmt ` qua `_parse_wav_header()` và căn chẵn sample 16-bit qua `_process_tts_chunk()` trước khi gửi raw `pcm_s16le` mono về frontend.
+**Lưu ý:** Endpoint `/tts/stream` của ZeroTTS trả dữ liệu trong container WAV (`audio/wav`). Adapter `services.tts_stream()` tự động bóc RIFF/WAVE header, đọc `sample_rate` thực tế từ chunk `fmt ` qua `_strip_wav_header()` và giữ `leftover` 1 byte để căn chẵn sample 16-bit trước khi yield `(pcm_chunk, sample_rate)` raw `pcm_s16le` mono về frontend.
 
 ### 2.4 Ghép metadata và binary
 
 Quy tắc bắt buộc: 1. Backend gửi một JSON `assistant.audio.chunk`. 2.
 Backend gửi ngay sau đó đúng một binary message cho chunk đó. 3. Không
 xen event JSON khác giữa metadata và binary. 4. Frontend chỉ nhận binary
-khi đang chờ audio payload theo metadata. 5. Kiểm tra `turn_id`; bỏ qua mọi event và chunk thuộc lượt đã bị hủy hoặc không khớp `currentTurnId`.
+khi đang chờ audio payload theo metadata. 5. Kiểm tra `turn_id`; frontend chỉ phát binary chunk khi `pendingChunkMeta && currentTurnId && pendingChunkMeta.turn_id === currentTurnId`, bỏ qua mọi event và chunk thuộc `ignoredTurnId` hoặc lệch `currentTurnId`.
 
 Nếu sau này cần multiplex nhiều luồng audio, chuyển sang envelope nhị
 phân có header hoặc mã hóa payload rõ ràng. Không cần làm phức tạp ở
@@ -144,28 +144,30 @@ MVP.
     đồng thời duy trì ring buffer `400 ms` (`6400` mẫu @ 16 kHz) lưu
     pre-roll.
 -   **Thứ tự ngắt lời phía Frontend (`frontend/app.js` + `frontend/audio.js`):**
-    1. Dừng phát loa tức thì (`audio.stopPlayback()`), xóa hàng đợi playback,
-       đánh dấu `discardedTurnId` / `interruptedTurnId` và bật `bargeInPending`.
+    1. Dừng phát loa tức thì (`stopPlayback()` xóa `pendingChunkMeta = null` và gọi `audio.stopPlayback()`),
+       đánh dấu `ignoredTurnId = currentTurnId`, `currentTurnId = null`, bật `waitingForListening = true` và `recording = true`.
     2. Gửi `{"type": "turn.interrupt", "turn_id": "..."}` trước.
     3. Gửi ngay dữ liệu pre-roll 400 ms (chia khung 100 ms / 3200 bytes
-       PCM16LE) và tiếp tục stream audio mới từ micro.
+       PCM16LE) và tiếp tục stream audio mới từ micro (nhờ `onPcm` cho phép gửi ngay khi `recording && waitingForListening`).
 -   **Xử lý phía Backend (`backend/voice.py`):**
     -   `VoiceSession.interrupt_turn()` bỏ qua `turn.interrupt` nếu
         phiên đang ở `listening` hoặc `error` (hoặc lệch `turn_id`).
-    -   Khi hợp lệ, backend thay `current_turn` bằng lượt mới ở chế độ
-        `stt_connecting=True`, chỉ hủy các `response_tasks` (LLM/TTS/fallback)
-        mà không đóng WebSocket hay xóa lịch sử trước đó, phát `playback.stop`
-        cho lượt cũ và `voice.state("listening")` mang `turn_id` mới.
+    -   Khi hợp lệ, backend gọi `_open_listening_turn(emit_stop_playback=True)`:
+        tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất (`MAX_AUDIO_QUEUE_FRAMES = 300`),
+        hủy toàn bộ `active_tasks` của lượt cũ mà không đóng WebSocket hay xóa `history` trước đó,
+        phát `playback.stop` cho lượt cũ, chuyển `voice.state("listening")` mang `turn_id` mới
+        và khởi chạy `_run_stt_turn(new_turn)`.
     -   Qwen3-ASR được mở kết nối mới theo từng lượt nói (không giữ
         phiên dự phòng lúc bot đang nói); mọi frame pre-roll/micro đến
-        trong lúc STT đang bắt tay được đệm FIFO (`pending_stt_audio`)
-        và xả nguyên thứ tự qua `_flush_stt_queue()` khi STT sẵn sàng.
--   **Lọc gói cũ & xử lý race với `ERROR` phía Frontend:**
-    `shouldIgnoreEvent()` chặn toàn bộ text/audio/state thuộc `discardedTurnId`
-    hoặc lệch `currentTurnId` trong lúc chờ `turn.start` / `turn.interrupt`,
-    nhưng vẫn cho `session.error` và `voice.state("error")` của đúng
-    `interruptedTurnId` đi qua nếu backend rơi vào `ERROR` ngay trước khi nhận
-    `turn.interrupt` — người dùng chỉ cần bấm **Bắt đầu nói** để mở lượt mới.
+        trong lúc STT đang bắt tay đều nằm sẵn theo thứ tự FIFO trong `turn.audio_queue`
+        và được vòng lặp `_run_stt_turn` gửi tuần tự lên STT ngay khi `STTClient.connect()` hoàn tất,
+        cho tới khi `finish_turn()` đẩy sentinel `None`.
+-   **Lọc gói cũ phía Frontend (`ignoredTurnId` & `waitingForListening`):**
+    `shouldIgnoreEvent()` trong `frontend/app.js` chặn dứt điểm mọi sự kiện có `turn_id === ignoredTurnId`;
+    khi `waitingForListening === true` (vừa gửi `turn.start` hoặc `turn.interrupt`) chỉ chấp nhận `voice.state`
+    có `state === "listening"` hoặc `state === "error"`; với `session.error` cho phép lỗi giao thức không gắn `turn_id`
+    (như `INVALID_JSON`) hoặc lỗi khớp `currentTurnId`; mọi sự kiện dữ liệu khác (`transcript.*`, `assistant.*`, `playback.stop`)
+    chỉ được xử lý khi đã có `currentTurnId` và `turn_id` khớp `currentTurnId`.
 
 ## 3. STT -- Qwen3-ASR-1.7B-ft
 
@@ -283,7 +285,7 @@ Request body do `services.tts_stream()` gửi:
 }
 ```
 
-Response trả stream WAV (thường `48 kHz`, `pcm_s16le`, `mono`). Adapter `services.tts_stream()` bóc header RIFF/WAVE và đọc `sample_rate` thực tế từ chunk `fmt ` ở chunk đầu tiên qua `_parse_wav_header()` (hỗ trợ cả extended WAV chunks), giữ/ghép byte lẻ qua `_process_tts_chunk()` để đảm bảo mỗi chunk truyền về frontend đều là raw PCM 16-bit chẵn byte.
+Response trả stream WAV (thường `48 kHz`, `pcm_s16le`, `mono`). Adapter `services.tts_stream(text)` là async generator trực tiếp bóc header RIFF/WAVE và đọc `sample_rate` thực tế từ chunk `fmt ` qua `_strip_wav_header()` (hỗ trợ cả extended WAV chunks), đồng thời giữ `leftover` 1 byte giữa các chunk để đảm bảo mỗi cặp `(pcm_chunk, sample_rate)` truyền về `voice.py` đều là raw PCM 16-bit chẵn byte.
 
 ## 6. Smart Turn v3.2
 
@@ -315,9 +317,7 @@ STT_SAMPLE_RATE=16000
 STT_VAD=silero
 STT_MAX_RETRIES=2
 STT_CONNECT_TIMEOUT=10.0
-STT_PENDING_MAX_AUDIO_BYTES=0
 STT_FINISH_TIMEOUT=5.0
-STT_MAX_DURATION_SECONDS=600
 
 TTS_BASE_URL=https://ai.vnpost.vn/zero-tts
 TTS_STREAM_PATH=/tts/stream
