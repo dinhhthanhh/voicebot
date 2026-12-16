@@ -101,15 +101,15 @@ sequenceDiagram
 
     FE->>FE: 1. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
     FE->>FE: 2. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source) & cập nhật UI
-    FE->>GW: 3. Gửi {"type": "turn.interrupt", "turn_id": "turn_1"} + nối đuôi ngay 4 khung preRollPcm (3200 B)
+    FE->>GW: 3. Gửi turn.interrupt (turn_1) + nối đuôi ngay 4 khung preRollPcm (3200 B)
 
-    GW->>VC: Đọc tuần tự gói #1: interrupt_turn("turn_1") -> _open_listening_turn(emit_stop_playback=True)
-    VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS; giữ WS & history)
+    GW->>VC: Đọc tuần tự gói 1 -> interrupt_turn("turn_1") -> _open_listening_turn(emit_stop_playback=True)
+    VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS, giữ WS & history)
     VC-->>FE: playback.stop (turn_1, FE lọc bỏ) + voice.state("listening", turn_2)
     FE->>FE: Nhận turn_2 -> currentTurnId=turn_2, waitingForListening=false, ignoredTurnId=null
     VC->>STT: Spawn _run_stt_turn(turn_2) -> STTClient.connect() bất đồng bộ
 
-    loop Trong lúc STT đang bắt tay (đọc tiếp gói #2..#N trên WS)
+    loop Trong lúc STT đang bắt tay (đọc tiếp các gói PCM trên WS)
         FE->>GW: Tiếp tục stream Binary PCM mới (onPcm khi recording && waitingForListening/listening)
         GW->>VC: handle_audio_frame(pcm) (4 khung pre-roll 400 ms + PCM mới)
         VC->>VC: turn_2.buffer_audio(pcm) (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
