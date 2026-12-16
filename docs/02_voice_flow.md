@@ -124,8 +124,8 @@ sequenceDiagram
 ### Cơ chế chống kích hoạt nhầm (False Barge-in & Echo)
 
 1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
-2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo mức năng lượng TTS thực tế đang phát với peak-hold **300 ms** (`REF_HOLD_FRAMES = 15`) và cửa sổ bảo vệ hội tụ AEC **240 ms** (`AEC_GUARD_FRAMES = 12`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
-3. **Ngưỡng động & xác nhận đa frame:** Cập nhật nền nhiễu thích ứng hai chiều khi yên lặng (chỉ chạy trong chế độ `barge_in` khi loa tắt và không có giọng nói, nên không bị giọng người dùng trong pha `streaming` kéo lệch), yêu cầu năng lượng tập trung trong dải thoại `300–3400 Hz`, ZCR hợp lệ, và xác nhận liên tiếp **120 ms** (yên lặng) / **160 ms** (đang phát có AEC) / **200 ms** (không AEC), có dung sai 1–2 frame cho khoảng đóng phụ âm ngắn (20–40 ms) trong tiếng Việt nhiều âm tiết.
+2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **240 ms** (`REF_HOLD_FRAMES = 12`) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 8`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
+3. **Ngưỡng động & xác nhận đa frame:** Cập nhật nền nhiễu thích ứng hai chiều khi yên lặng (chỉ chạy trong chế độ `barge_in` khi loa tắt và không có giọng nói, nên không bị giọng người dùng trong pha `streaming` kéo lệch), yêu cầu năng lượng tập trung trong dải thoại `300–3400 Hz`, ZCR hợp lệ, và xác nhận liên tiếp **80 ms** (yên lặng hoặc đang phát có AEC) / **140 ms** (không AEC), có dung sai 1–2 frame cho khoảng đóng phụ âm ngắn (20–40 ms) trong tiếng Việt nhiều âm tiết.
 
 ---
 

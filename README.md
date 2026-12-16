@@ -39,7 +39,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 - **Chống dội âm đa tầng (AEC Loopback + TTS Reference):** Thiết lập loopback `RTCPeerConnection` để hỗ trợ Acoustic Echo Cancellation trình duyệt, đồng thời đưa tín hiệu tham chiếu TTS vào Input 1 của `MicProcessor` kết hợp cửa sổ bảo vệ AEC để chống kích hoạt nhầm do echo.
 - **Phát hiện Speech Onset & Pre-roll Ring Buffer (400 ms):**
   - Microphone tiếp tục hoạt động ở chế độ giám sát `barge_in` trong cả trạng thái `thinking`, `speaking` và khoảng chờ giữa các lượt.
-  - Bộ phát hiện Speech Onset tại AudioWorklet sử dụng ngưỡng động theo nhiễu nền, tỉ lệ năng lượng dải thoại (300–3400 Hz), ZCR và xác nhận nhiều frame liên tiếp (120–200 ms), kết hợp ring buffer 400 ms (`6400` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
+  - Bộ phát hiện Speech Onset tại AudioWorklet sử dụng ngưỡng động theo nhiễu nền, tỉ lệ năng lượng dải thoại (300–3400 Hz), ZCR và xác nhận nhiều frame liên tiếp (80–140 ms), kết hợp ring buffer 400 ms (`6400` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
 - **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
   - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms cùng luồng audio mới lên backend.
   - Backend hủy các `active_tasks` của lượt cũ (giữ nguyên WebSocket session và `history` đã lưu), tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất và mở kết nối Qwen3-ASR mới theo nhu cầu trong `_run_stt_turn` để giữ trọn âm đầu FIFO trong lúc STT bắt tay.

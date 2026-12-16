@@ -200,7 +200,8 @@
                 lp1.connect(lp2);
 
                 if (!workletRegistered) {
-                    await audioCtx.audioWorklet.addModule(new URL("mic-processor.js", window.location.href).href);
+                    const workletUrl = new URL("mic-processor.js?v=3", window.location.href).href;
+                    await audioCtx.audioWorklet.addModule(workletUrl);
                     workletRegistered = true;
                 }
 

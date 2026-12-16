@@ -139,7 +139,7 @@ MVP.
     AudioWorklet `MicProcessor` tiếp tục chạy ở chế độ `barge_in` trong
     cả `thinking`, `speaking` và khoảng chờ giữa hai lượt. Detector dùng
     ngưỡng động theo nhiễu nền, lọc dải tiếng nói `300–3400 Hz`, kiểm
-    tra ZCR, xác nhận nhiều frame 20 ms liên tiếp (`120–200 ms`), kết
+    tra ZCR, xác nhận nhiều frame 20 ms liên tiếp (`80–140 ms`), kết
     hợp tham chiếu loa TTS (Input 1) cùng AEC loopback để chống dội âm,
     đồng thời duy trì ring buffer `400 ms` (`6400` mẫu @ 16 kHz) lưu
     pre-roll.

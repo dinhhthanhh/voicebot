@@ -15,26 +15,26 @@ const LP_ALPHA = ((2 * Math.PI * 3400) / TARGET_SR) / (1 + (2 * Math.PI * 3400) 
 
 const NOISE_FLOOR_INIT = 0.005;
 const NOISE_FLOOR_MIN = 0.002;
-const NOISE_FLOOR_MAX = 0.045;
+const NOISE_FLOOR_MAX = 0.025;
 const NOISE_ALPHA_DOWN = 0.08;
 const NOISE_ALPHA_UP = 0.015;
 
-const MIN_QUIET_RMS = 0.015;
-const MIN_SPEAKING_RMS = 0.020;
-const QUIET_SNR_MULT = 3.2;
-const SPEAKING_SNR_MULT = 3.6;
+const MIN_QUIET_RMS = 0.009;
+const MIN_SPEAKING_RMS = 0.010;
+const QUIET_SNR_MULT = 2.5;
+const SPEAKING_SNR_MULT = 2.5;
 
-const REF_HOLD_FRAMES = 15;       // 300 ms peak-hold bù trễ WebRTC AEC loopback + phòng
-const AEC_GUARD_FRAMES = 12;      // 240 ms siết ngưỡng khi TTS mới bắt đầu (AEC3 hội tụ)
+const REF_HOLD_FRAMES = 12;       // 240 ms hold bù trễ WebRTC AEC loopback + phòng
+const AEC_GUARD_FRAMES = 8;       // 160 ms siết ngưỡng khi TTS mới bắt đầu (AEC3 hội tụ)
 const REF_ACTIVE_RMS = 0.003;
 const REF_ONSET_RMS = 0.005;
 
-const MIN_BAND_RATIO = 0.32;
+const MIN_BAND_RATIO = 0.25;
 const MIN_ZCR = 0.008;
 const MAX_ZCR = 0.44;
-const CONFIRM_QUIET = 6;          // 120 ms
-const CONFIRM_SPEAKING = 8;       // 160 ms (có AEC)
-const CONFIRM_NO_AEC = 10;        // 200 ms (không AEC)
+const CONFIRM_QUIET = 4;          // 80 ms
+const CONFIRM_SPEAKING = 4;       // 80 ms (có AEC)
+const CONFIRM_NO_AEC = 7;         // 140 ms (không AEC)
 
 const BaseProcessor = typeof AudioWorkletProcessor !== "undefined"
     ? AudioWorkletProcessor
@@ -72,7 +72,8 @@ class MicProcessor extends BaseProcessor {
         this.noiseFloor = NOISE_FLOOR_INIT;
         this.refHistory = new Float32Array(REF_HOLD_FRAMES);
         this.refHistIdx = 0;
-        this.refFramePeak = 0;
+        this.refFrameSq = 0;
+        this.refFrameSamples = 0;
         this.prevRefEnv = 0;
         this.aecGuardFrames = 0;
         this.onsetFrames = 0;
@@ -118,7 +119,8 @@ class MicProcessor extends BaseProcessor {
     _resetRef() {
         this.botSpeaking = false;
         this.refHistory.fill(0);
-        this.refFramePeak = 0;
+        this.refFrameSq = 0;
+        this.refFrameSamples = 0;
         this.prevRefEnv = 0;
         this.aecGuardFrames = 0;
     }
@@ -166,9 +168,13 @@ class MicProcessor extends BaseProcessor {
     }
 
     _advanceRefEnvelope() {
-        this.refHistory[this.refHistIdx] = this.refFramePeak;
+        const refRms = this.refFrameSamples > 0
+            ? Math.sqrt(this.refFrameSq / this.refFrameSamples)
+            : 0;
+        this.refHistory[this.refHistIdx] = refRms;
         this.refHistIdx = (this.refHistIdx + 1) % REF_HOLD_FRAMES;
-        this.refFramePeak = 0;
+        this.refFrameSq = 0;
+        this.refFrameSamples = 0;
 
         let maxRef = 0;
         for (let i = 0; i < REF_HOLD_FRAMES; i++) {
@@ -203,7 +209,8 @@ class MicProcessor extends BaseProcessor {
         this.frameBandSq = 0;
         this.frameZeroCrossings = 0;
 
-        const isSpeechLikeBand = (bandRms / (fullRms + 1e-6)) >= MIN_BAND_RATIO
+        const bandRatio = bandRms / (fullRms + 1e-6);
+        const isSpeechLikeBand = bandRatio >= MIN_BAND_RATIO
             && zcr >= MIN_ZCR && zcr <= MAX_ZCR;
         this._updateNoiseFloor(bandRms, ttsRefEnv, isSpeechLikeBand);
         if (this.mode !== "barge_in") return;
@@ -216,14 +223,14 @@ class MicProcessor extends BaseProcessor {
             requiredFrames = CONFIRM_QUIET;
         } else {
             const echoFactor = this.aecActive
-                ? (this.aecGuardFrames > 0 ? 0.38 : 0.22)
-                : (this.aecGuardFrames > 0 ? 0.70 : 0.55);
+                ? (this.aecGuardFrames > 0 ? 0.07 : 0.04)
+                : (this.aecGuardFrames > 0 ? 0.32 : 0.22);
             threshold = Math.max(MIN_SPEAKING_RMS, this.noiseFloor * SPEAKING_SNR_MULT, ttsRefEnv * echoFactor);
             requiredFrames = this.aecActive ? CONFIRM_SPEAKING : CONFIRM_NO_AEC;
         }
 
         if (bandRms < threshold || !isSpeechLikeBand) {
-            const maxMisses = this.onsetFrames >= 4 ? 2 : (this.onsetFrames >= 2 ? 1 : 0);
+            const maxMisses = this.onsetFrames >= 3 ? 2 : (this.onsetFrames >= 1 ? 1 : 0);
             if (this.onsetMisses < maxMisses) {
                 this.onsetMisses++;
                 return;
@@ -280,8 +287,8 @@ class MicProcessor extends BaseProcessor {
         if (refChunk?.length) {
             let sq = 0;
             for (let i = 0; i < refChunk.length; i++) sq += refChunk[i] * refChunk[i];
-            const rms = Math.sqrt(sq / refChunk.length);
-            if (rms > this.refFramePeak) this.refFramePeak = rms;
+            this.refFrameSq += sq;
+            this.refFrameSamples += refChunk.length;
         }
         if (!micChunk?.length) return true;
 
