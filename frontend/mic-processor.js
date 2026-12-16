@@ -13,28 +13,44 @@ const PRE_ROLL_SAMPLES = 6400;    // 400 ms @ 16 kHz
 const HP_ALPHA = 1 / (1 + (2 * Math.PI * 300) / TARGET_SR);
 const LP_ALPHA = ((2 * Math.PI * 3400) / TARGET_SR) / (1 + (2 * Math.PI * 3400) / TARGET_SR);
 
-const NOISE_FLOOR_INIT = 0.005;
-const NOISE_FLOOR_MIN = 0.002;
-const NOISE_FLOOR_MAX = 0.025;
-const NOISE_ALPHA_DOWN = 0.08;
-const NOISE_ALPHA_UP = 0.015;
+// =============================================================================
+// CẤU HÌNH NGƯỠNG BARGE-IN (chỉnh độ nhạy ngắt lời & chống vọng loa tại đây)
+// Lưu ý: Sau khi sửa, bấm Ctrl+Shift+R (hoặc tăng `?v=` ở audio.js) để nạp lại Worklet.
+// =============================================================================
 
-const MIN_QUIET_RMS = 0.009;
-const MIN_SPEAKING_RMS = 0.010;
-const QUIET_SNR_MULT = 2.5;
-const SPEAKING_SNR_MULT = 2.5;
+// 1) Nền nhiễu phòng thích ứng (tự đo khi bot im lặng)
+const NOISE_FLOOR_INIT = 0.005;   // Giá trị nền nhiễu khởi tạo
+const NOISE_FLOOR_MIN = 0.002;    // Sàn nền nhiễu tối thiểu
+const NOISE_FLOOR_MAX = 0.025;    // Trần nền nhiễu (tránh tiếng quạt đẩy ngưỡng quá cao)
+const NOISE_ALPHA_DOWN = 0.08;    // Tốc độ hạ nền nhiễu khi phòng yên tĩnh hơn
+const NOISE_ALPHA_UP = 0.015;     // Tốc độ nâng nền nhiễu khi phòng ồn hơn
 
-const REF_HOLD_FRAMES = 12;       // 240 ms hold bù trễ WebRTC AEC loopback + phòng
-const AEC_GUARD_FRAMES = 8;       // 160 ms siết ngưỡng khi TTS mới bắt đầu (AEC3 hội tụ)
-const REF_ACTIVE_RMS = 0.003;
-const REF_ONSET_RMS = 0.005;
+// 2) Ngưỡng độ to giọng nói (giảm = nhạy hơn; tăng = khó kích hoạt hơn / đỡ bắt nhầm tạp âm)
+const MIN_QUIET_RMS = 0.009;      // Ngưỡng RMS tối thiểu khi bot đang im (thinking / chờ 600 ms)
+const MIN_SPEAKING_RMS = 0.010;   // Ngưỡng RMS tối thiểu khi bot đang phát loa (speaking)
+const QUIET_SNR_MULT = 2.5;       // Giọng nói phải lớn hơn nền nhiễu bao nhiêu lần (lúc bot im)
+const SPEAKING_SNR_MULT = 2.5;    // Giọng nói phải lớn hơn nền nhiễu bao nhiêu lần (lúc bot nói)
 
-const MIN_BAND_RATIO = 0.25;
-const MIN_ZCR = 0.008;
-const MAX_ZCR = 0.44;
-const CONFIRM_QUIET = 4;          // 80 ms
-const CONFIRM_SPEAKING = 4;       // 80 ms (có AEC)
-const CONFIRM_NO_AEC = 7;         // 140 ms (không AEC)
+// 3) Hệ số chống vọng loa theo tín hiệu TTS tham chiếu (Input 1):
+//    threshold >= ttsRefEnv * echoFactor
+//    - Mở loa to mà bot tự ngắt nhầm -> TĂNG các hệ số này lên
+//    - Nói bình thường khó ngắt lúc bot đọc to -> GIẢM các hệ số này xuống
+const ECHO_FACTOR_AEC = 0.04;         // Có WebRTC AEC (ổn định)
+const ECHO_FACTOR_AEC_GUARD = 0.07;   // Có WebRTC AEC (160 ms đầu khi bot mới cất tiếng)
+const ECHO_FACTOR_NO_AEC = 0.22;      // Không có AEC loopback (ổn định)
+const ECHO_FACTOR_NO_AEC_GUARD = 0.32;// Không có AEC loopback (160 ms đầu)
+const REF_HOLD_FRAMES = 12;           // 240 ms giữ đỉnh tham chiếu bù trễ âm học loa -> mic
+const AEC_GUARD_FRAMES = 8;           // 160 ms siết ngưỡng đầu câu để chờ AEC3 hội tụ
+const REF_ACTIVE_RMS = 0.003;         // Mức tối thiểu coi như loa đang có tín hiệu phát
+const REF_ONSET_RMS = 0.005;          // Mức kích hoạt cửa sổ bảo vệ AEC_GUARD_FRAMES
+
+// 4) Bộ lọc đặc trưng giọng người & số khung xác nhận (mỗi khung = 20 ms)
+const MIN_BAND_RATIO = 0.25;      // Tỉ lệ năng lượng dải thoại 300–3400 Hz tối thiểu
+const MIN_ZCR = 0.008;            // Ngưỡng Zero-Crossing Rate dưới (loại tiếng ù trầm)
+const MAX_ZCR = 0.44;             // Ngưỡng Zero-Crossing Rate trên (loại tiếng xì/rít)
+const CONFIRM_QUIET = 4;          // 4 khung = 80 ms liên tiếp (lúc bot im)
+const CONFIRM_SPEAKING = 4;       // 4 khung = 80 ms liên tiếp (bot nói + có AEC; tăng lên 5-6 nếu hay cắt nhầm)
+const CONFIRM_NO_AEC = 7;         // 7 khung = 140 ms liên tiếp (bot nói + không có AEC)
 
 const BaseProcessor = typeof AudioWorkletProcessor !== "undefined"
     ? AudioWorkletProcessor
@@ -223,8 +239,8 @@ class MicProcessor extends BaseProcessor {
             requiredFrames = CONFIRM_QUIET;
         } else {
             const echoFactor = this.aecActive
-                ? (this.aecGuardFrames > 0 ? 0.07 : 0.04)
-                : (this.aecGuardFrames > 0 ? 0.32 : 0.22);
+                ? (this.aecGuardFrames > 0 ? ECHO_FACTOR_AEC_GUARD : ECHO_FACTOR_AEC)
+                : (this.aecGuardFrames > 0 ? ECHO_FACTOR_NO_AEC_GUARD : ECHO_FACTOR_NO_AEC);
             threshold = Math.max(MIN_SPEAKING_RMS, this.noiseFloor * SPEAKING_SNR_MULT, ttsRefEnv * echoFactor);
             requiredFrames = this.aecActive ? CONFIRM_SPEAKING : CONFIRM_NO_AEC;
         }
