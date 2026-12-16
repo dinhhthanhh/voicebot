@@ -107,7 +107,10 @@
     }
 
     function shouldIgnoreEvent(m) {
-        if (m.turn_id && m.turn_id === ignoredTurnId) return true;
+        const isBargeInError = waitingForListening
+            && recording
+            && (m.type === "session.error" || (m.type === "voice.state" && m.state === "error"));
+        if (m.turn_id && m.turn_id === ignoredTurnId && !isBargeInError) return true;
         if (m.type === "voice.state") {
             return waitingForListening && m.state !== "listening" && m.state !== "error";
         }
@@ -220,6 +223,7 @@
                 break;
             case "session.error": {
                 waitingForListening = false;
+                ignoredTurnId = null;
                 const code = m.code ? `[${m.code}] ` : "";
                 const baseMsg = m.message || "Lỗi xử lý phiên.";
                 const hint = m.code && RETRYABLE_ERROR_CODES.has(m.code)

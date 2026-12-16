@@ -162,12 +162,14 @@ MVP.
         trong lúc STT đang bắt tay đều nằm sẵn theo thứ tự FIFO trong `turn.audio_queue`
         và được vòng lặp `_run_stt_turn` gửi tuần tự lên STT ngay khi `STTClient.connect()` hoàn tất,
         cho tới khi `finish_turn()` đẩy sentinel `None`.
--   **Lọc gói cũ phía Frontend (`ignoredTurnId` & `waitingForListening`):**
-    `shouldIgnoreEvent()` trong `frontend/app.js` chặn dứt điểm mọi sự kiện có `turn_id === ignoredTurnId`;
-    khi `waitingForListening === true` (vừa gửi `turn.start` hoặc `turn.interrupt`) chỉ chấp nhận `voice.state`
+-   **Lọc gói cũ & xử lý race Barge-in với `ERROR` phía Frontend (`ignoredTurnId` & `waitingForListening`):**
+    `shouldIgnoreEvent()` trong `frontend/app.js` chặn mọi sự kiện trễ có `turn_id === ignoredTurnId` — ngoại trừ
+    `session.error` và `voice.state("error")` xảy ra đúng lúc đang chờ Barge-in (`waitingForListening && recording`),
+    giúp hiển thị lỗi và thoát trạng thái chờ nếu backend rơi vào `ERROR` ngay trước khi nhận `turn.interrupt`.
+    Khi `waitingForListening === true` (vừa gửi `turn.start` hoặc `turn.interrupt`), frontend chỉ chấp nhận `voice.state`
     có `state === "listening"` hoặc `state === "error"`; với `session.error` cho phép lỗi giao thức không gắn `turn_id`
-    (như `INVALID_JSON`) hoặc lỗi khớp `currentTurnId`; mọi sự kiện dữ liệu khác (`transcript.*`, `assistant.*`, `playback.stop`)
-    chỉ được xử lý khi đã có `currentTurnId` và `turn_id` khớp `currentTurnId`.
+    (như `INVALID_JSON`), lỗi khớp `currentTurnId` hoặc lỗi race khi Barge-in (đồng thời xóa `ignoredTurnId` và `waitingForListening`);
+    mọi sự kiện dữ liệu khác (`transcript.*`, `assistant.*`, `playback.stop`) chỉ được xử lý khi đã có `currentTurnId` và `turn_id` khớp `currentTurnId`.
 
 ## 3. STT -- Qwen3-ASR-1.7B-ft
 
