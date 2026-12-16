@@ -84,45 +84,45 @@ voice-bot/
 
 Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án) dựa trên `backend/.env.example`:
 
-| Biến môi trường              | Mặc định                                                     | Mô tả                                                         |
-| :--------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------ |
-| `APP_HOST`                   | `127.0.0.1`                                                  | Host chạy FastAPI server                                      |
-| `APP_PORT`                   | `8000`                                                       | Port chạy FastAPI server                                      |
-| `APP_LOG_LEVEL`              | `INFO`                                                       | Mức log hệ thống (`DEBUG`, `INFO`, `WARNING`, `ERROR`)        |
-| `APP_RELOAD`                 | `false`                                                      | Tự động reload uvicorn khi phát triển (`true`/`false`)        |
-| `LLM_CHAT_COMPLETIONS_URL`   | `https://ai.vnpost.vn/vllm-qwen38-27b/v1/chat/completions`   | OpenAI-compatible chat completions endpoint của LLM           |
-| `LLM_MODEL`                  | `""`                                                         | Tên model LLM (để trống nếu vLLM tự định tuyến)               |
-| `LLM_TEMPERATURE`            | `0`                                                          | Độ sáng tạo của câu trả lời LLM                               |
-| `LLM_REASONING_EFFORT`       | `low`                                                        | Mức reasoning effort gửi kèm payload LLM                      |
-| `LLM_TIMEOUT_SECONDS`        | `90`                                                         | Timeout tối đa cho lượt stream LLM                            |
-| `STT_WS_URL`                 | `wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream`                | WebSocket streaming endpoint của Qwen3-ASR                    |
-| `STT_MODEL`                  | `qwen3-asr-1p7b-ft`                                          | Tên mô hình nhận diện giọng nói                               |
-| `STT_LANGUAGE`               | `Vietnamese`                                                 | Ngôn ngữ nhận diện giọng nói                                  |
-| `STT_SAMPLE_RATE`            | `16000`                                                      | Tần số lấy mẫu âm thanh đầu vào cho STT (Hz)                  |
-| `STT_VAD`                    | `silero`                                                     | Cơ chế VAD phía STT server                                    |
-| `STT_MAX_RETRIES`            | `2`                                                          | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm        |
-| `STT_CONNECT_TIMEOUT`        | `10.0`                                                       | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry |
-| `STT_PENDING_MAX_AUDIO_BYTES`| `0`                                                          | Trần FIFO PCM đệm chờ STT bắt tay (`0` = tự tính theo `STT_CONNECT_TIMEOUT` + 2s dư pre-roll) |
-| `STT_FINISH_TIMEOUT`         | `5.0`                                                        | Timeout (giây) chờ gói `final` sau khi gửi `finish`           |
-| `STT_MAX_DURATION_SECONDS`   | `600`                                                        | Thời lượng tối đa (giây) cho một turn STT                     |
-| `TTS_BASE_URL`               | `https://ai.vnpost.vn/zero-tts`                              | Base URL dịch vụ Zero-TTS                                     |
-| `TTS_STREAM_PATH`            | `/tts/stream`                                                | Đường dẫn API stream TTS                                      |
-| `TTS_VOICE`                  | `maichi`                                                     | Giọng đọc mặc định của Zero-TTS                               |
-| `TTS_TIMEOUT_SECONDS`        | `90`                                                         | Timeout tối đa (giây) cho request TTS stream                  |
-| `TTS_SAMPLE_RATE`            | `48000`                                                      | Tần số âm thanh trả về từ TTS (Hz)                            |
-| `TTS_SPLIT_LIMIT`            | `450`                                                        | Giới hạn ký tự tối đa mỗi đoạn gửi sang TTS                   |
-| `TTS_MIN_CHARS`              | `8`                                                          | Ngưỡng ký tự tối thiểu trước khi xuất câu TTS                 |
-| `TTS_MAX_SENTENCES`          | `8`                                                          | Số câu thoại tối đa trước khi thực hiện capping               |
-| `TTS_MAX_CHARS`              | `600`                                                        | Số ký tự thoại tối đa trước khi thực hiện capping             |
-| `VOICE_MAX_HISTORY_PAIRS`    | `8`                                                          | Số cặp hội thoại user/assistant tối đa lưu trong RAM          |
-| `TURN_MAX_AUDIO_BYTES`       | `256000`                                                     | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn        |
-| `TURN_NO_SPEECH_TIMEOUT_SECONDS` | `12.0`                                                   | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE` |
-| `SMART_TURN_MODEL_PATH`      | `models/smart-turn-v3.2-cpu.onnx`                            | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án) |
-| `SMART_TURN_THRESHOLD`       | `0.70`                                                       | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)|
-| `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                              | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận   |
-| `SMART_TURN_FALLBACK_SECONDS`| `5.0`                                                        | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt|
-| `NO_SMART_TURN_SILENCE_SECONDS` | `1.5`                                                     | Thời gian im lặng (giây) chốt lượt khi không có model Smart Turn |
-| `SMART_TURN_MAX_WORKERS`     | `2`                                                          | Số worker threads trong ThreadPool cho Smart Turn             |
+| Biến môi trường                      | Mặc định                                                  | Mô tả                                                                                                   |
+| :--------------------------------------- | :----------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `APP_HOST`                             | `127.0.0.1`                                                | Host chạy FastAPI server                                                                                 |
+| `APP_PORT`                             | `8000`                                                     | Port chạy FastAPI server                                                                                 |
+| `APP_LOG_LEVEL`                        | `INFO`                                                     | Mức log hệ thống (`DEBUG`, `INFO`, `WARNING`, `ERROR`)                                         |
+| `APP_RELOAD`                           | `false`                                                    | Tự động reload uvicorn khi phát triển (`true`/`false`)                                           |
+| `LLM_CHAT_COMPLETIONS_URL`             | `https://ai.vnpost.vn/vllm-qwen38-27b/v1/chat/completions` | OpenAI-compatible chat completions endpoint của LLM                                                      |
+| `LLM_MODEL`                            | `""`                                                       | Tên model LLM (để trống nếu vLLM tự định tuyến)                                                  |
+| `LLM_TEMPERATURE`                      | `0`                                                        | Độ sáng tạo của câu trả lời LLM                                                                   |
+| `LLM_REASONING_EFFORT`                 | `low`                                                      | Mức reasoning effort gửi kèm payload LLM                                                               |
+| `LLM_TIMEOUT_SECONDS`                  | `90`                                                       | Timeout tối đa cho lượt stream LLM                                                                    |
+| `STT_WS_URL`                           | `wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream`              | WebSocket streaming endpoint của Qwen3-ASR                                                               |
+| `STT_MODEL`                            | `qwen3-asr-1p7b-ft`                                        | Tên mô hình nhận diện giọng nói                                                                    |
+| `STT_LANGUAGE`                         | `Vietnamese`                                               | Ngôn ngữ nhận diện giọng nói                                                                        |
+| `STT_SAMPLE_RATE`                      | `16000`                                                    | Tần số lấy mẫu âm thanh đầu vào cho STT (Hz)                                                      |
+| `STT_VAD`                              | `silero`                                                   | Cơ chế VAD phía STT server                                                                             |
+| `STT_MAX_RETRIES`                      | `2`                                                        | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm                                         |
+| `STT_CONNECT_TIMEOUT`                  | `10.0`                                                     | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry                  |
+| `STT_PENDING_MAX_AUDIO_BYTES`          | `0`                                                        | Trần FIFO PCM đệm chờ STT bắt tay (`0` = tự tính theo `STT_CONNECT_TIMEOUT` + 2s dư pre-roll) |
+| `STT_FINISH_TIMEOUT`                   | `5.0`                                                      | Timeout (giây) chờ gói `final` sau khi gửi `finish`                                               |
+| `STT_MAX_DURATION_SECONDS`             | `600`                                                      | Thời lượng tối đa (giây) cho một turn STT                                                          |
+| `TTS_BASE_URL`                         | `https://ai.vnpost.vn/zero-tts`                            | Base URL dịch vụ Zero-TTS                                                                               |
+| `TTS_STREAM_PATH`                      | `/tts/stream`                                              | Đường dẫn API stream TTS                                                                              |
+| `TTS_VOICE`                            | `maichi`                                                   | Giọng đọc mặc định của Zero-TTS                                                                    |
+| `TTS_TIMEOUT_SECONDS`                  | `90`                                                       | Timeout tối đa (giây) cho request TTS stream                                                           |
+| `TTS_SAMPLE_RATE`                      | `48000`                                                    | Tần số âm thanh trả về từ TTS (Hz)                                                                  |
+| `TTS_SPLIT_LIMIT`                      | `450`                                                      | Giới hạn ký tự tối đa mỗi đoạn gửi sang TTS                                                     |
+| `TTS_MIN_CHARS`                        | `8`                                                        | Ngưỡng ký tự tối thiểu trước khi xuất câu TTS                                                   |
+| `TTS_MAX_SENTENCES`                    | `8`                                                        | Số câu thoại tối đa trước khi thực hiện capping                                                  |
+| `TTS_MAX_CHARS`                        | `600`                                                      | Số ký tự thoại tối đa trước khi thực hiện capping                                               |
+| `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
+| `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
+| `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
+| `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
+| `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
+| `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                                      | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận                                     |
+| `SMART_TURN_FALLBACK_SECONDS`          | `5.0`                                                      | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt                             |
+| `NO_SMART_TURN_SILENCE_SECONDS`        | `1.5`                                                      | Thời gian im lặng (giây) chốt lượt khi không có model Smart Turn                                  |
+| `SMART_TURN_MAX_WORKERS`               | `2`                                                        | Số worker threads trong ThreadPool cho Smart Turn                                                        |
 
 ---
 
