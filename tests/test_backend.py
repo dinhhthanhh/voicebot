@@ -1,17 +1,19 @@
-"""Unit tests cho backend Voicebot MVP (Sections 1–3: config, text_processing, services)."""
+"""Unit tests cho backend Voicebot MVP (Sections 1–5)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 import websockets
 
-from backend import services
+from backend import main, services, voice
 from backend.config import Settings, get_settings, settings
 from backend.text_processing import (
     REMAINDER_NOTE,
@@ -21,6 +23,7 @@ from backend.text_processing import (
     normalize_tts,
     split_tts,
 )
+from backend.voice import TurnState, VoiceSession, VoiceState
 
 
 @pytest.fixture
@@ -397,3 +400,526 @@ def test_smart_turn_detector_sync_predict():
     assert detector._sync_predict(b"", sample_rate=16000) == 0.0
     assert abs(detector._sync_predict(b"\x01\x02" * 4000, sample_rate=16000) - 0.85) < 1e-5
     assert abs(detector._sync_predict(b"\x01\x02" * 130_000, sample_rate=16000) - 0.85) < 1e-5
+
+
+# =============================================================================
+# 4. Tests cho VoiceSession, Smart Turn & Barge-in (backend/voice.py)
+# =============================================================================
+class _FakeSTTClient:
+    """STTClient giả lập phục vụ kiểm thử luồng `TurnState.audio_queue` và `VoiceSession`."""
+
+    def __init__(
+        self,
+        *,
+        final_text: str = "",
+        finish_error: Exception | None = None,
+        finish_gate: asyncio.Event | None = None,
+    ) -> None:
+        self.final_text = final_text
+        self.finish_error = finish_error
+        self.finish_gate = finish_gate
+        self.audio_sent: list[bytes] = []
+        self.event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.is_active = True
+        self.closed = False
+
+    def push_event(self, event: dict[str, Any]) -> None:
+        self.event_queue.put_nowait(event)
+
+    async def send_audio(self, pcm_bytes: bytes) -> None:
+        self.audio_sent.append(pcm_bytes)
+
+    async def events(self) -> AsyncIterator[dict[str, Any]]:
+        while (ev := await self.event_queue.get()) is not None:
+            yield ev
+
+    async def finish(self, timeout: float | None = None) -> str:
+        _ = timeout
+        if self.finish_gate is not None:
+            await self.finish_gate.wait()
+        await self.close()
+        if self.finish_error is not None:
+            raise self.finish_error
+        return self.final_text
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.is_active = False
+            self.event_queue.put_nowait(None)
+
+
+def _make_session(
+    session_id: str = "sess_voice",
+) -> tuple[VoiceSession, list[dict[str, Any]], list[bytes]]:
+    events: list[dict[str, Any]] = []
+    audio_chunks: list[bytes] = []
+
+    async def send_json(payload: dict[str, Any]) -> None:
+        events.append(payload)
+
+    async def send_bin(data: bytes) -> None:
+        audio_chunks.append(data)
+
+    session = VoiceSession(
+        session_id=session_id,
+        send_json_cb=send_json,
+        send_binary_cb=send_bin,
+    )
+    return session, events, audio_chunks
+
+
+async def _wait_until(predicate: Callable[[], bool], timeout: float = 1.5) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Hết thời gian chờ điều kiện bất đồng bộ trong test.")
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.anyio
+async def test_normal_turn_lifecycle_and_pairwise_history(monkeypatch: pytest.MonkeyPatch):
+    fake_stt = _FakeSTTClient(final_text="Giá cước EMS đi Đà Nẵng bao nhiêu?")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, fake_stt))
+    )
+
+    async def fake_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        yield "Dạ cước "
+        yield "EMS từ 15.000 đồng ạ."
+
+    async def fake_tts(_text: str) -> AsyncIterator[tuple[bytes, int]]:
+        yield b"\x01\x02" * 40, 24000
+
+    monkeypatch.setattr(services, "llm_stream", fake_llm)
+    monkeypatch.setattr(services, "tts_stream", fake_tts)
+
+    session, events, audio_chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    turn = session.current_turn
+    assert isinstance(turn, TurnState)
+    assert isinstance(turn.audio_queue, asyncio.Queue)
+    assert turn.finishing is False
+    assert session.is_active_turn(turn.turn_id) is True
+    assert session.is_active_turn(None) is False
+    assert session.is_active_turn("") is False
+    await _wait_until(lambda: turn.stt_ready is True)
+
+    await session.handle_audio_frame(b"\x10\x00" * 50)
+    await session.handle_audio_frame(b"\x20\x00\xff")  # Byte lẻ cuối được cắt chẵn thay vì fail
+    fake_stt.push_event({"type": "partial", "text": "Giá cước EMS"})
+    await _wait_until(lambda: any(e["type"] == "transcript.partial" for e in events))
+    assert turn.has_speech is True
+
+    await session.handle_event({"type": "turn.finish", "turn_id": turn.turn_id})
+    await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events))
+    assert fake_stt.audio_sent == [b"\x10\x00" * 50, b"\x20\x00"]
+    assert fake_stt.closed is True
+    assert session.state == VoiceState.SPEAKING
+    assert len(audio_chunks) >= 1
+    assert session.history == [
+        {"role": "user", "content": "Giá cước EMS đi Đà Nẵng bao nhiêu?"},
+        {"role": "assistant", "content": "Dạ cước EMS từ 15.000 đồng ạ."},
+    ]
+
+    await session.handle_event({"type": "playback.done", "turn_id": turn.turn_id})
+    assert session.state == VoiceState.IDLE
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_smart_turn_hesitation_keeps_listening_until_complete(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    finish_gate = asyncio.Event()
+    fake_stt = _FakeSTTClient(final_text="Cho tôi gửi bưu phẩm", finish_gate=finish_gate)
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, fake_stt))
+    )
+
+    probs = iter([0.35, 0.85])
+    predict_calls = 0
+
+    class FakeDetector:
+        is_ready = True
+
+        async def predict(self, _audio: bytes) -> float:
+            nonlocal predict_calls
+            predict_calls += 1
+            return next(probs)
+
+    monkeypatch.setattr(services, "smart_turn_detector", FakeDetector())
+
+    session, _events, _chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    turn = session.current_turn
+    assert turn is not None
+    await _wait_until(lambda: turn.stt_ready is True)
+
+    await session.handle_audio_frame(b"\x02\x00" * 2000)
+    fake_stt.push_event({"type": "vad", "state": "speech_started"})
+    fake_stt.push_event({"type": "vad", "state": "speech_ended"})
+    await _wait_until(lambda: predict_calls == 1)
+    assert session.state == VoiceState.LISTENING
+    assert turn.smart_turn_task is not None and not turn.smart_turn_task.done()
+
+    # Người dùng nói tiếp -> hủy ngay `smart_turn_task` đang chờ vòng kiểm tra tiếp theo
+    fake_stt.push_event({"type": "vad", "state": "speech_started"})
+    await _wait_until(lambda: turn.is_vad_speaking is True and turn.smart_turn_task is None)
+
+    # Dứt câu lần 2 với xác suất 0.85 >= 0.70 -> tự động gọi `finish_turn` chuyển sang `THINKING`
+    fake_stt.push_event({"type": "vad", "state": "speech_ended"})
+    await _wait_until(lambda: session.state == VoiceState.THINKING, timeout=1.5)
+    assert predict_calls == 2
+    assert turn.finishing is True
+    finish_gate.set()
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_no_speech_timeout_and_post_speech_silence_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fast_cfg = Settings(
+        turn_no_speech_timeout_seconds=0.06,
+        no_smart_turn_silence_seconds=0.06,
+        smart_turn_fallback_seconds=0.06,
+    )
+    monkeypatch.setattr(voice, "settings", fast_cfg)
+
+    connect_gate = asyncio.Event()
+    stt_1 = _FakeSTTClient()
+
+    async def gated_connect(*_args: Any) -> _FakeSTTClient:
+        await connect_gate.wait()
+        return stt_1
+
+    monkeypatch.setattr(services.STTClient, "connect", staticmethod(gated_connect))
+
+    session, _events, _chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    turn_1 = session.current_turn
+    assert turn_1 is not None and turn_1.stt_ready is False
+
+    # Khi STT chưa sẵn sàng (`stt_ready=False`), quá hạn `started_at` vẫn không tự hủy lượt
+    turn_1.started_at = time.monotonic() - 10.0
+    await session.handle_audio_frame(b"\x00\x00" * 160)
+    assert session.state == VoiceState.LISTENING
+
+    connect_gate.set()
+    await _wait_until(lambda: session.state == VoiceState.IDLE)
+    assert session.current_turn is None
+
+    # Sau khi đã có tiếng nói, im lặng vượt ngưỡng fallback sẽ tự chốt `finish_turn` -> `THINKING`
+    finish_gate = asyncio.Event()
+    stt_2 = _FakeSTTClient(final_text="Alo bưu điện", finish_gate=finish_gate)
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_2))
+    )
+    await session.handle_event({"type": "turn.start"})
+    turn_2 = session.current_turn
+    assert turn_2 is not None
+    await _wait_until(lambda: turn_2.stt_ready is True)
+
+    stt_2.push_event({"type": "partial", "text": "Alo"})
+    await _wait_until(lambda: turn_2.has_speech is True)
+    turn_2.last_speech_time = time.monotonic() - 5.0
+    await session.handle_audio_frame(b"\x00\x00" * 160)
+    assert session.state == VoiceState.THINKING
+    assert turn_2.finishing is True
+    finish_gate.set()
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_empty_and_filler_transcripts_skip_llm(monkeypatch: pytest.MonkeyPatch):
+    stt_queue = iter([_FakeSTTClient(final_text=""), _FakeSTTClient(final_text="ừm à")])
+    monkeypatch.setattr(
+        services.STTClient,
+        "connect",
+        staticmethod(lambda *_a: asyncio.sleep(0, next(stt_queue))),
+    )
+
+    llm_calls = 0
+    tts_inputs: list[str] = []
+
+    async def forbidden_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        nonlocal llm_calls
+        llm_calls += 1
+        yield "không được gọi"
+
+    async def fake_tts(text: str) -> AsyncIterator[tuple[bytes, int]]:
+        tts_inputs.append(text)
+        yield b"\x03\x04" * 20, 24000
+
+    monkeypatch.setattr(services, "llm_stream", forbidden_llm)
+    monkeypatch.setattr(services, "tts_stream", fake_tts)
+
+    session, events, _chunks = _make_session()
+    for expected_final in ("", "ừm à"):
+        events.clear()
+        await session.handle_event({"type": "turn.start"})
+        turn = session.current_turn
+        assert turn is not None
+        await _wait_until(lambda t=turn: t.stt_ready is True)
+        await session.handle_event({"type": "turn.finish", "turn_id": turn.turn_id})
+        await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events))
+        finals = [e["text"] for e in events if e["type"] == "transcript.final"]
+        assert finals == [expected_final]
+        await session.handle_event({"type": "playback.done", "turn_id": turn.turn_id})
+        assert session.state == VoiceState.IDLE
+
+    assert llm_calls == 0
+    assert len(tts_inputs) == 2
+    assert session.history == []
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_stt_finish_timeout_falls_back_to_last_partial(monkeypatch: pytest.MonkeyPatch):
+    stt_with_partial = _FakeSTTClient(
+        finish_error=services.STTError("timeout", code="STT_TIMEOUT")
+    )
+    stt_without_partial = _FakeSTTClient(
+        finish_error=services.STTError("timeout", code="STT_TIMEOUT")
+    )
+    stts = iter([stt_with_partial, stt_without_partial])
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, next(stts)))
+    )
+
+    async def fake_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        yield "Đã tra cứu bưu cục gần nhất ạ."
+
+    async def fake_tts(_text: str) -> AsyncIterator[tuple[bytes, int]]:
+        yield b"\x01\x02" * 20, 24000
+
+    monkeypatch.setattr(services, "llm_stream", fake_llm)
+    monkeypatch.setattr(services, "tts_stream", fake_tts)
+
+    session, events, _chunks = _make_session()
+
+    # Case 1: Có `last_partial_text` -> dùng bản partial dự phòng thay vì báo lỗi
+    await session.handle_event({"type": "turn.start"})
+    turn_1 = session.current_turn
+    assert turn_1 is not None
+    await _wait_until(lambda: turn_1.stt_ready is True)
+    stt_with_partial.push_event({"type": "partial", "text": "tra cứu bưu cục"})
+    await _wait_until(lambda: turn_1.last_partial_text == "tra cứu bưu cục")
+    await session.handle_event({"type": "turn.finish", "turn_id": turn_1.turn_id})
+    await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events))
+    assert session.history[0] == {"role": "user", "content": "tra cứu bưu cục"}
+    await session.handle_event({"type": "playback.done", "turn_id": turn_1.turn_id})
+
+    # Case 2: Không có partial nào -> chuyển phiên sang `ERROR` với mã `STT_TIMEOUT`
+    events.clear()
+    await session.handle_event({"type": "turn.start"})
+    turn_2 = session.current_turn
+    assert turn_2 is not None
+    await _wait_until(lambda: turn_2.stt_ready is True)
+    await session.handle_event({"type": "turn.finish", "turn_id": turn_2.turn_id})
+    await _wait_until(lambda: session.state == VoiceState.ERROR)
+    err_events = [e for e in events if e["type"] == "session.error"]
+    assert len(err_events) == 1 and err_events[0]["code"] == "STT_TIMEOUT"
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_empty_tts_output_returns_session_from_thinking_to_idle(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fake_stt = _FakeSTTClient(final_text="xin chào")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, fake_stt))
+    )
+
+    async def md_only_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        yield "***"
+
+    async def empty_tts(_text: str) -> AsyncIterator[tuple[bytes, int]]:
+        if False:
+            yield b"", 24000
+
+    monkeypatch.setattr(services, "llm_stream", md_only_llm)
+    monkeypatch.setattr(services, "tts_stream", empty_tts)
+
+    session, events, _chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    turn = session.current_turn
+    assert turn is not None
+    await _wait_until(lambda: turn.stt_ready is True)
+    await session.handle_event({"type": "turn.finish", "turn_id": turn.turn_id})
+    await _wait_until(lambda: session.state == VoiceState.IDLE)
+
+    states = [e["state"] for e in events if e["type"] == "voice.state"]
+    assert states == ["listening", "thinking", "idle"]
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_finish_turn_before_stt_ready_flushes_queue_and_responds(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    connect_gate = asyncio.Event()
+    fake_stt = _FakeSTTClient(final_text="gửi hàng hỏa tốc")
+
+    async def gated_connect(*_args: Any) -> _FakeSTTClient:
+        await connect_gate.wait()
+        return fake_stt
+
+    async def fake_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        yield "Dạ mời bạn mang bưu gửi ra bưu cục ạ."
+
+    async def fake_tts(_text: str) -> AsyncIterator[tuple[bytes, int]]:
+        yield b"\x07\x08" * 20, 24000
+
+    monkeypatch.setattr(services.STTClient, "connect", staticmethod(gated_connect))
+    monkeypatch.setattr(services, "llm_stream", fake_llm)
+    monkeypatch.setattr(services, "tts_stream", fake_tts)
+
+    session, events, _chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    turn = session.current_turn
+    assert turn is not None and turn.stt_ready is False
+
+    queued_frames = [b"\x01\x00" * 60, b"\x02\x00" * 60, b"\x03\x00" * 60]
+    for frame in queued_frames:
+        await session.handle_audio_frame(frame)
+
+    # Bấm kết thúc lượt trước khi `STTClient.connect` hoàn tất bắt tay
+    await session.handle_event({"type": "turn.finish", "turn_id": turn.turn_id})
+    assert session.state == VoiceState.THINKING
+    assert turn.finishing is True
+    await session.handle_audio_frame(b"\x99\x00" * 60)  # Frame trễ sau finish bị bỏ qua
+
+    connect_gate.set()
+    await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events))
+    assert fake_stt.audio_sent == queued_frames
+    assert fake_stt.closed is True
+    assert session.history[-1]["content"] == "Dạ mời bạn mang bưu gửi ra bưu cục ạ."
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_barge_in_streams_preroll_fifo_through_audio_queue(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stt_1 = _FakeSTTClient(final_text="câu hỏi dài")
+    stt_2 = _FakeSTTClient(final_text="câu hỏi mới sau barge in")
+    turn2_gate = asyncio.Event()
+    connect_count = 0
+
+    async def fake_connect(*_args: Any) -> _FakeSTTClient:
+        nonlocal connect_count
+        connect_count += 1
+        if connect_count == 1:
+            return stt_1
+        await turn2_gate.wait()
+        return stt_2
+
+    llm1_hold = asyncio.Event()
+    llm1_closed = False
+    llm_call = 0
+
+    async def fake_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        nonlocal llm1_closed, llm_call
+        llm_call += 1
+        if llm_call == 1:
+            try:
+                yield "Câu trả lời đầu tiên đang đọc dở. "
+                await llm1_hold.wait()
+            finally:
+                llm1_closed = True
+            return
+        yield "Đã nhận câu mới ạ."
+
+    async def fake_tts(_text: str) -> AsyncIterator[tuple[bytes, int]]:
+        yield b"\x11\x22" * 30, 24000
+
+    monkeypatch.setattr(services.STTClient, "connect", staticmethod(fake_connect))
+    monkeypatch.setattr(services, "llm_stream", fake_llm)
+    monkeypatch.setattr(services, "tts_stream", fake_tts)
+
+    session, events, _chunks = _make_session()
+    prior_history = [
+        {"role": "user", "content": "lượt trước"},
+        {"role": "assistant", "content": "phản hồi trước"},
+    ]
+    session.history = list(prior_history)
+
+    await session.handle_event({"type": "turn.start"})
+    turn_1 = session.current_turn
+    assert turn_1 is not None
+    await _wait_until(lambda: turn_1.stt_ready is True)
+    await session.handle_event({"type": "turn.finish", "turn_id": turn_1.turn_id})
+    await _wait_until(lambda: session.state == VoiceState.SPEAKING)
+
+    # Barge-in khi bot đang SPEAKING: hủy LLM/TTS cũ, giữ nguyên `prior_history`
+    events.clear()
+    await session.handle_event({"type": "turn.interrupt", "turn_id": turn_1.turn_id})
+    turn_2 = session.current_turn
+    assert turn_2 is not None and turn_2.turn_id != turn_1.turn_id
+    assert session.state == VoiceState.LISTENING
+    assert llm1_closed is True
+    assert session.history == prior_history
+    assert events[0]["type"] == "playback.stop" and events[0]["turn_id"] == turn_1.turn_id
+    assert events[1]["type"] == "voice.state" and events[1]["state"] == "listening"
+    assert events[1]["turn_id"] == turn_2.turn_id
+
+    # Đẩy 4 chunk pre-roll (400 ms) + 1 chunk live ngay trong lúc STT lượt mới đang bắt tay
+    preroll = [bytes([idx, 0]) * 80 for idx in range(1, 5)]
+    live_chunk = b"\x05\x00" * 80
+    for chunk in [*preroll, live_chunk]:
+        await session.handle_audio_frame(chunk)
+    assert turn_2.audio_queue.qsize() == 5
+
+    turn2_gate.set()
+    await _wait_until(lambda: len(stt_2.audio_sent) == 5)
+    assert stt_2.audio_sent == [*preroll, live_chunk]
+
+    await session.handle_event({"type": "turn.finish", "turn_id": turn_2.turn_id})
+    await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events))
+    assert len(session.history) == 4
+    await session.close()
+
+
+# =============================================================================
+# 5. Tests cho Huỷ phiên & FastAPI Gateway Routing (backend/main.py)
+# =============================================================================
+@pytest.mark.anyio
+async def test_cancel_turn_and_gateway_ws_routing(monkeypatch: pytest.MonkeyPatch):
+    fake_stt = _FakeSTTClient()
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, fake_stt))
+    )
+
+    health = await main.health_check()
+    assert health == {
+        "status": "ok",
+        "smart_turn_ready": services.smart_turn_detector.is_ready,
+    }
+
+    session, events, _chunks = _make_session()
+    await main._handle_ws_message(session, {"text": "{not-valid-json"})
+    await main._handle_ws_message(session, {"text": "[1, 2, 3]"})
+    err_codes = [e["code"] for e in events if e["type"] == "session.error"]
+    assert err_codes == ["INVALID_JSON", "INVALID_PAYLOAD"]
+
+    await main._handle_ws_message(session, {"text": json.dumps({"type": "turn.start"})})
+    turn = session.current_turn
+    assert turn is not None and session.state == VoiceState.LISTENING
+    await _wait_until(lambda: turn.stt_ready is True)
+
+    await main._handle_ws_message(session, {"bytes": b"\x09\x00" * 40})
+    await _wait_until(lambda: fake_stt.audio_sent == [b"\x09\x00" * 40])
+
+    # `session.cancel` lệch `turn_id` bị bỏ qua; đúng lượt (hoặc không `turn_id`) reset về `IDLE`
+    await main._handle_ws_message(
+        session, {"text": json.dumps({"type": "session.cancel", "turn_id": "stale_turn"})}
+    )
+    assert session.state == VoiceState.LISTENING
+    await main._handle_ws_message(session, {"text": json.dumps({"type": "session.cancel"})})
+    assert session.state == VoiceState.IDLE
+    assert session.current_turn is None
+    assert fake_stt.closed is True
+    await session.close()
