@@ -90,32 +90,35 @@ sequenceDiagram
     participant U as User
     participant WP as MicProcessor (AudioWorklet)
     participant FE as app.js + audio.js
+    participant GW as main.py (WS Loop)
     participant VC as voice.py (VoiceSession)
     participant STT as Qwen3-ASR (Lượt mới)
 
-    Note over WP,VC: Bot đang ở thinking hoặc speaking (turn_1)
+    Note over WP,VC: Bot đang ở thinking, speaking hoặc chờ 600 ms giữa 2 lượt (turn_1)
     U->>WP: Bắt đầu nói đè lên giọng bot
     WP->>WP: Kiểm tra Speech Onset (ngưỡng động + dải 300-3400 Hz + ZCR + tham chiếu TTS)
     WP->>FE: postMessage("barge_in", preRollPcm 400 ms) & tự chuyển sang "streaming"
 
-    FE->>FE: 1. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source)
-    FE->>FE: 2. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
-    FE->>VC: 3. Gửi JSON {"type": "turn.interrupt", "turn_id": "turn_1"}
-    FE->>VC: 4. Gửi ngay preRollPcm (chia khung 3200 B) + tiếp tục stream PCM mới
+    FE->>FE: 1. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
+    FE->>FE: 2. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source) & cập nhật UI
+    FE->>GW: 3. Gửi {"type": "turn.interrupt", "turn_id": "turn_1"} + nối đuôi ngay 4 khung preRollPcm (3200 B)
 
-    VC->>VC: interrupt_turn() -> _open_listening_turn(emit_stop_playback=True)
+    GW->>VC: Đọc tuần tự gói #1: interrupt_turn("turn_1") -> _open_listening_turn(emit_stop_playback=True)
     VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS; giữ WS & history)
-    VC-->>FE: playback.stop (turn_1) + voice.state("listening", turn_2)
-    VC->>STT: _run_stt_turn(turn_2) mở kết nối Qwen3-ASR mới bất đồng bộ
+    VC-->>FE: playback.stop (turn_1, FE lọc bỏ) + voice.state("listening", turn_2)
+    FE->>FE: Nhận turn_2 -> currentTurnId=turn_2, waitingForListening=false, ignoredTurnId=null
+    VC->>STT: Spawn _run_stt_turn(turn_2) -> STTClient.connect() bất đồng bộ
 
-    loop Trong lúc STT đang bắt tay
-        FE->>VC: Binary PCM (pre-roll 400 ms + âm đầu đang nói)
-        VC->>VC: buffer_audio() (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
+    loop Trong lúc STT đang bắt tay (đọc tiếp gói #2..#N trên WS)
+        FE->>GW: Tiếp tục stream Binary PCM mới (onPcm khi recording && waitingForListening/listening)
+        GW->>VC: handle_audio_frame(pcm) (4 khung pre-roll 400 ms + PCM mới)
+        VC->>VC: turn_2.buffer_audio(pcm) (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
     end
 
     STT-->>VC: ready
-    VC->>STT: Bật _forward_stt() + vòng lặp đọc turn_2.audio_queue gửi tuần tự FIFO lên STT
-    Note over VC,STT: Tiếp tục nhận dạng & xử lý câu nói mới bình thường
+    VC->>VC: turn_2.stt_ready=True, bật _forward_stt() & _watch_no_speech_timeout()
+    VC->>STT: Vòng lặp await turn_2.audio_queue.get() -> gửi FIFO pre-roll + PCM mới cho tới None
+    Note over VC,STT: Tiếp tục nhận dạng, chạy Smart Turn & xử lý câu nói mới bình thường
 ```
 
 ### Cơ chế chống kích hoạt nhầm (False Barge-in & Echo)

@@ -144,10 +144,9 @@ MVP.
     đồng thời duy trì ring buffer `400 ms` (`6400` mẫu @ 16 kHz) lưu
     pre-roll.
 -   **Thứ tự ngắt lời phía Frontend (`frontend/app.js` + `frontend/audio.js`):**
-    1. Dừng phát loa tức thì (`stopPlayback()` xóa `pendingChunkMeta = null` và gọi `audio.stopPlayback()`),
-       đánh dấu `ignoredTurnId = currentTurnId`, `currentTurnId = null`, bật `waitingForListening = true` và `recording = true`.
+    1. Đánh dấu `ignoredTurnId = currentTurnId`, `currentTurnId = null`, bật `waitingForListening = true` và `recording = true`, rồi dừng phát loa tức thì (`stopPlayback()` xóa `pendingChunkMeta = null` và gọi `audio.stopPlayback()`).
     2. Gửi `{"type": "turn.interrupt", "turn_id": "..."}` trước.
-    3. Gửi ngay dữ liệu pre-roll 400 ms (chia khung 100 ms / 3200 bytes
+    3. Gửi nối đuôi ngay dữ liệu pre-roll 400 ms (chia khung 100 ms / 3200 bytes
        PCM16LE) và tiếp tục stream audio mới từ micro (nhờ `onPcm` cho phép gửi ngay khi `recording && waitingForListening`).
 -   **Xử lý phía Backend (`backend/voice.py`):**
     -   `VoiceSession.interrupt_turn()` bỏ qua `turn.interrupt` nếu
