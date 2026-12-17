@@ -205,7 +205,7 @@ VoiceSession:
 
 **Quy tắc lịch sử (`history`):**
 - Chỉ commit đồng thời cặp `user` + `assistant` khi LLM hoàn tất trọn vẹn (`_finalize_llm`) và lượt vẫn còn hợp lệ.
-- Không lưu `partial`, không lưu lượt bị ngắt bởi Barge-in/cancel/lỗi.
+- Không lưu `partial`, transcript rỗng/từ đệm, lỗi, hay lượt bị ngắt **trước** khi LLM hoàn tất; nếu LLM đã hoàn tất rồi mới bị Barge-in trong lúc TTS đang phát thì cặp hội thoại vẫn được giữ trong `history`.
 - Giới hạn mặc định `VOICE_MAX_HISTORY_PAIRS = 8` cặp gần nhất (không tính `system` prompt).
 
 ## 5. State Machine

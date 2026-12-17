@@ -53,7 +53,7 @@ Một WebSocket nội bộ tồn tại trong một Voice session. Dùng JSON tex
 
 Binary message từ frontend là microphone PCM sau khi chuẩn hóa:
 - Mono, `PCM16LE`, `16 kHz`.
-- Khung `100 ms` (`3200` bytes), độ dài luôn chẵn byte.
+- Thường là khung `100 ms` (`3200` bytes); có thể ngắn hơn ở gói `flush` cuối lượt hoặc gói dư của `pre-roll`, độ dài luôn chẵn byte và ≤ `1 MiB`.
 
 ### 2.2 Backend → Client
 

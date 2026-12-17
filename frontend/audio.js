@@ -447,7 +447,6 @@ registerProcessor("mic-processor", MicProcessor);
                         const preRollPcm = extractPreRollPcm();
                         if (onBargeIn(preRollPcm, res.metrics)) {
                             streamFill = 0;
-                            sileroVad.resetPlaybackRef();
                         }
                     }
                 }

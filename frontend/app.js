@@ -189,7 +189,16 @@
         let m;
         try {
             m = JSON.parse(ev.data);
-            log(ev.data, "in");
+            if (window.VOICEBOT_DEBUG) {
+                log(ev.data, "in");
+            } else if (
+                m.type === "voice.state"
+                || m.type === "playback.stop"
+                || m.type === "assistant.audio.done"
+                || m.type === "session.error"
+            ) {
+                log(ev.data, "in");
+            }
         } catch (_) {
             return;
         }

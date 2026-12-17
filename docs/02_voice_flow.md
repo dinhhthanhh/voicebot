@@ -162,6 +162,6 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 
 ## 7. Quản lý lịch sử & Dọn dẹp tài nguyên
 
-- **Pairwise Commit:** Chỉ ghi cặp `user` + `assistant` vào `session.history` trong `_finalize_llm()` sau khi LLM hoàn tất và lượt vẫn đang active (`is_active_turn(turn_id)`). Lượt bị Barge-in, cancel hoặc lỗi không làm hỏng cặp hội thoại.
+- **Pairwise Commit:** Chỉ ghi cặp `user` + `assistant` vào `session.history` trong `_finalize_llm()` sau khi LLM hoàn tất và lượt vẫn đang active (`is_active_turn(turn_id)`). Lượt lỗi, rỗng/từ đệm hoặc bị Barge-in/cancel **trước** khi LLM xong sẽ bị bỏ qua; nếu LLM đã hoàn tất rồi mới bị ngắt khi đang phát TTS thì cặp hội thoại vẫn được giữ lại.
 - **Đóng stream tức thì:** `_closing_stream()` gọi `aclose()` trực tiếp lên async generator `llm_stream()` và `tts_stream()` ngay khi `break`/`return`/`CancelledError`, tránh rò rỉ kết nối HTTP keep-alive.
 - **Dọn dẹp STT không rò rỉ slot:** `_replace_turn()` và `TurnState.clear()` đảm bảo hủy toàn bộ `active_tasks` (bao gồm `stt_task`), xả `audio_queue` và hủy các watcher trước khi mở lượt mới; `_run_stt_turn()` luôn hủy `forward_task` và gọi `stt.close()` trong khối `finally`. `VoiceSession.close()` đảm bảo idempotent khi WebSocket ngắt kết nối đột ngột.

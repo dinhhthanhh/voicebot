@@ -439,7 +439,11 @@ class VoiceSession:
             final_text = (await stt.finish()).strip()
         except services.STTError as stt_err:
             if stt_err.code == "STT_TIMEOUT" and last_partial:
-                logger.warning("STT timeout [%s], dùng partial: '%s'", turn.turn_id, last_partial)
+                logger.warning(
+                    "STT timeout [%s], dùng partial fallback (%d ký tự).",
+                    turn.turn_id,
+                    len(last_partial),
+                )
                 return last_partial
             raise
         return final_text or last_partial

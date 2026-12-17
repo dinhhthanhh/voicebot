@@ -18,11 +18,11 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
   - Tự động nhận diện khi người dùng chỉ ngập ngừng phát ra từ đệm (*"ừm"*, *"ờm"*, *"à"*...) hoặc STT không nhận diện được văn bản (chuỗi rỗng), đồng thời không lọc các câu xác nhận ngắn như *"ừ"*, *"ờ"*, *"hả"*.
   - Phản hồi câu thoại ngắn nhắc nhở (*"Tôi đang lắng nghe..."* hoặc *"Tôi chưa nghe rõ, bạn vui lòng nói lại nhé."*) qua TTS và tự động kích hoạt lượt nghe tiếp theo mà không cần gọi LLM, giúp tiết kiệm tài nguyên và giữ luồng đàm thoại thông suốt.
 - **Bộ lọc làm sạch Markdown nội dòng (`clean_md` trong `text_processing.py`):**
-  - Làm sạch các link Markdown (`[text](url)` → `text`) và loại bỏ URL (`https?://...`).
+  - Làm sạch các link Markdown (`[text](url)` → `text`) và rút gọn URL trần thành tên miền (`https://vnpost.vn/...` → `vnpost.vn`).
   - Xóa các ký hiệu định dạng văn bản inline (`*`, `_`, `` ` ``, `~`, `#`) và các dấu đầu dòng (bullet points: `-`, `*`, `+`, `•`, `1.`, `1)`) để câu thoại được phát âm tự nhiên.
 - **Bộ lọc luồng LLM (`TTSStreamer` trong `text_processing.py`):**
   - **Tách câu thời gian thực:** Nhận diện ranh giới câu tự nhiên theo dấu ngắt câu (`.`, `!`, `?`, `…`, xuống dòng), bỏ qua các từ viết tắt phổ biến (`TP.`, tên viết tắt `A.`, `v.v.`, số thứ tự `1.`).
-  - **Capping an toàn:** Giới hạn tối đa số câu (mặc định 8 câu) hoặc độ dài (mặc định 600 ký tự thoại); tự động gắn thêm câu thông báo thoại *"Phần còn lại đã được hiển thị trên màn hình."* khi đạt ngưỡng.
+  - **Capping an toàn:** Giới hạn tối đa số câu (mặc định 8 câu) hoặc độ dài tích lũy (mặc định 600 ký tự thoại, áp dụng từ câu thứ 2 trở đi để không cắt trắng câu mở đầu); tự động gắn thêm câu thông báo thoại *"Phần còn lại đã được hiển thị trên màn hình."* khi đạt ngưỡng.
 - **Hậu xử lý văn bản đọc TTS (`normalize_tts` trong `text_processing.py`):**
   - Chuẩn hóa số điện thoại (hotline, quốc tế +84, số nội hạt), ngày tháng & khoảng ngày (phân biệt với khoảng thời gian/giá trị như `2-3 ngày`, `15.000đ - 20.000đ`), dịch vụ `24/7` (*"hai tư trên bảy"*), phân số/ngõ ngách `10/2`.
   - Đọc chuẩn tiền tệ (`đồng`, `tỷ`, `nghìn`), phân tách hàng nghìn, số thập phân (*"không phẩy..."*), đơn vị đo (`km`, `kg`, `cm`, `m²`, `l`...), thuật ngữ ngắn (`5G`, `4K`) và đánh vần mã vận đơn (`VN123456789VN`).
