@@ -281,6 +281,13 @@ def test_tts_streamer_replaces_tables_charts_and_images_with_screen_notes():
     assert "mermaid" not in joined.lower()
     assert "flowchart" not in joined.lower()
 
+    # Đường phân cách Markdown (---) KHÔNG được nhận diện nhầm là bảng
+    hr_reply = "Thông tin gói cước.\n\n---\n\nBạn có thể tham khảo thêm."
+    hr_streamer = TTSStreamer(min_chars=4)
+    hr_out = hr_streamer.feed(hr_reply) + hr_streamer.flush()
+    assert TABLE_NOTE not in hr_out
+    assert hr_out == ["Thông tin gói cước.", "Bạn có thể tham khảo thêm."]
+
 
 # =============================================================================
 # 3. Tests cho Service Adapters (backend/services.py)
@@ -1206,7 +1213,18 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     assert session3.current_turn is not None and session3.current_turn.turn_id != turn_3.turn_id
     await session3.close()
 
-    # Case 5: Mipo chờ rất lâu -> phát đủ 2 nấc câu đệm rồi nối tiếp câu trả lời thật (không lưu ack)
+
+@pytest.mark.anyio
+async def test_thinking_ack_two_stage_partial_prefix_and_ack_tts_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tts_calls: list[str] = []
+
+    async def record_tts(text: str) -> AsyncIterator[tuple[bytes, int]]:
+        tts_calls.append(text)
+        yield b"\x01\x02" * 16, 48000
+
+    # Case 1: Mipo chờ rất lâu -> phát đủ 2 nấc câu đệm rồi nối tiếp câu trả lời thật (không lưu ack)
     two_stage_cfg = Settings(
         _env_file=None,
         thinking_ack_delay_seconds=0.03,
@@ -1217,7 +1235,6 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     monkeypatch.setattr(
         services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_5))
     )
-    tts_calls.clear()
 
     async def very_slow_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
         await asyncio.sleep(0.14)
@@ -1241,3 +1258,46 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     assert text_done_5 == ["Pin rời cần đóng gói chống chập cực theo quy định."]
     assert len(session5.history) == 2
     await session5.close()
+
+    # Case 2: Chatbot trả sớm mẩu chưa thành câu ("Dạ, ") rồi gọi tool lâu -> Ack VẪN phát trong lúc chờ;
+    # đồng thời nếu TTS của câu đệm gặp lỗi thì chỉ bỏ qua câu đệm, KHÔNG hủy kết quả chatbot thật
+    slow_cfg = Settings(_env_file=None, thinking_ack_delay_seconds=0.04)
+    monkeypatch.setattr(voice, "settings", slow_cfg)
+    stt_6 = _FakeSTTClient(final_text="Đơn hàng của tôi đâu?")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_6))
+    )
+    tts_calls.clear()
+
+    async def prefix_then_tool_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        yield "Dạ, "
+        await asyncio.sleep(0.12)
+        yield "đơn hàng của bạn đang được vận chuyển."
+
+    async def fail_ack_then_ok_tts(text: str) -> AsyncIterator[tuple[bytes, int]]:
+        tts_calls.append(text)
+        if text == normalize_tts(slow_cfg.thinking_ack_text):
+            raise services.TTSError("ZeroTTS lỗi tạm lúc đọc ack", code="TTS_TIMEOUT")
+        yield b"\x03\x04" * 16, 48000
+
+    monkeypatch.setattr(services, "llm_stream", prefix_then_tool_llm)
+    monkeypatch.setattr(services, "tts_stream", fail_ack_then_ok_tts)
+    session6, events6, _chunks6 = _make_session("sess_ack_partial_and_err")
+    await session6.handle_event({"type": "turn.start"})
+    turn_6 = session6.current_turn
+    assert turn_6 is not None
+    await _wait_until(lambda: turn_6.stt_ready is True)
+    await session6.handle_event({"type": "turn.finish", "turn_id": turn_6.turn_id})
+    await _wait_until(lambda: turn_6.stt_task is None, timeout=1.0)
+
+    assert len(tts_calls) == 2
+    assert tts_calls[0] == normalize_tts(slow_cfg.thinking_ack_text)
+    assert "đang được vận chuyển" in tts_calls[1].lower()
+    assert session6.state == VoiceState.SPEAKING
+    assert any(e["type"] == "assistant.audio.done" for e in events6)
+    assert not any(e["type"] == "session.error" for e in events6)
+    assert session6.history == [
+        {"role": "user", "content": "Đơn hàng của tôi đâu?"},
+        {"role": "assistant", "content": "Dạ, đơn hàng của bạn đang được vận chuyển."},
+    ]
+    await session6.close()

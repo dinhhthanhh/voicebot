@@ -328,10 +328,10 @@ class VoiceSession:
         user_text: str,
         chunks: list[str],
         streamer: TTSStreamer,
-        queue: asyncio.Queue[str | None],
+        queue: asyncio.Queue[tuple[str, bool] | None],
     ) -> None:
         for sentence in streamer.feed():
-            await queue.put(sentence)
+            await queue.put((sentence, False))
         if full_text := "".join(chunks).strip():
             await self.emit_event(
                 "assistant.text.done", turn_id=turn_id, text=full_text, active_turn_only=True
@@ -344,9 +344,9 @@ class VoiceSession:
     async def _produce_llm(
         self,
         turn_id: str,
-        queue: asyncio.Queue[str | None],
+        queue: asyncio.Queue[tuple[str, bool] | None],
         user_text: str,
-        first_token_event: asyncio.Event,
+        first_sentence_event: asyncio.Event,
     ) -> None:
         """Stream token từ LLM về client đồng thời tách câu đẩy sang hàng đợi TTS."""
         streamer, chunks, flushed = TTSStreamer(), [], False
@@ -359,14 +359,14 @@ class VoiceSession:
                     delta = raw_delta if chunks else raw_delta.lstrip("\r\n ")
                     if not delta:
                         continue
-                    first_token_event.set()
                     chunks.append(delta)
                     await self.emit_event(
                         "assistant.text.delta", turn_id=turn_id, text=delta, active_turn_only=True
                     )
                     for sentence in streamer.feed(delta):
-                        await queue.put(sentence)
-            first_token_event.set()
+                        first_sentence_event.set()
+                        await queue.put((sentence, False))
+            first_sentence_event.set()
             if self.is_active_turn(turn_id):
                 await self._finalize_llm(turn_id, user_text, chunks, streamer, queue)
                 flushed = True
@@ -376,7 +376,7 @@ class VoiceSession:
             logger.exception("Lỗi LLM không xác định turn [%s]: %s", turn_id, exc)
             raise services.LLMError(f"Lỗi LLM stream: {exc}", code="LLM_STREAM_ERROR") from exc
         finally:
-            first_token_event.set()
+            first_sentence_event.set()
             if not flushed:
                 _drain_queue(queue)
                 with contextlib.suppress(Exception):
@@ -385,10 +385,10 @@ class VoiceSession:
     async def _maybe_enqueue_thinking_ack(
         self,
         turn_id: str,
-        first_token_event: asyncio.Event,
-        queue: asyncio.Queue[str | None],
+        first_sentence_event: asyncio.Event,
+        queue: asyncio.Queue[tuple[str, bool] | None],
     ) -> None:
-        """Phát tối đa 2 nấc câu đệm chờ qua TTS nếu LLM/Mipo chờ lâu mới có token đầu tiên."""
+        """Phát tối đa 2 nấc câu đệm chờ qua TTS nếu LLM/Mipo lâu chưa có câu đủ để đọc."""
         stages = (
             (settings.thinking_ack_delay_seconds, settings.thinking_ack_text),
             (settings.thinking_ack_second_delay_seconds, settings.thinking_ack_second_text),
@@ -397,33 +397,47 @@ class VoiceSession:
             if delay <= 0 or not text.strip():
                 break
             try:
-                await asyncio.wait_for(first_token_event.wait(), timeout=delay)
+                await asyncio.wait_for(first_sentence_event.wait(), timeout=delay)
                 return
             except TimeoutError:
-                if first_token_event.is_set() or not self.is_active_turn(turn_id):
+                if first_sentence_event.is_set() or not self.is_active_turn(turn_id):
                     return
-                await queue.put(normalize_tts(text))
+                await queue.put((normalize_tts(text), True))
 
-    async def _stream_sentence_audio(self, turn_id: str, sentence: str, chunk_id: int) -> int:
-        async with _closing_stream(services.tts_stream(sentence)) as tts_gen:
-            async for pcm_chunk, sample_rate in tts_gen:
-                if not self.is_active_turn(turn_id):
-                    return chunk_id
-                if self.state != VoiceState.SPEAKING:
-                    await self.set_state(VoiceState.SPEAKING)
-                await self.emit_audio_chunk(turn_id, chunk_id, pcm_chunk, sample_rate=sample_rate)
-                chunk_id += 1
+    async def _stream_sentence_audio(
+        self, turn_id: str, sentence: str, chunk_id: int, *, is_ack: bool = False
+    ) -> int:
+        try:
+            async with _closing_stream(services.tts_stream(sentence)) as tts_gen:
+                async for pcm_chunk, sample_rate in tts_gen:
+                    if not self.is_active_turn(turn_id):
+                        return chunk_id
+                    if self.state != VoiceState.SPEAKING:
+                        await self.set_state(VoiceState.SPEAKING)
+                    await self.emit_audio_chunk(
+                        turn_id, chunk_id, pcm_chunk, sample_rate=sample_rate
+                    )
+                    chunk_id += 1
+        except Exception as exc:
+            if not is_ack:
+                raise
+            logger.warning("Bỏ qua lỗi TTS câu đệm turn [%s]: %s", turn_id, exc)
         return chunk_id
 
-    async def _stream_tts(self, turn_id: str, queue: asyncio.Queue[str | None]) -> None:
+    async def _stream_tts(
+        self, turn_id: str, queue: asyncio.Queue[tuple[str, bool] | None]
+    ) -> None:
         """Rút từng câu từ queue, phát TTS và chốt `IDLE` hoặc `assistant.audio.done`."""
         chunk_id = 1
         try:
             while self.is_active_turn(turn_id):
-                sentence = await queue.get()
-                if sentence is None or not self.is_active_turn(turn_id):
+                item = await queue.get()
+                if item is None or not self.is_active_turn(turn_id):
                     break
-                chunk_id = await self._stream_sentence_audio(turn_id, sentence, chunk_id)
+                sentence, is_ack = item
+                chunk_id = await self._stream_sentence_audio(
+                    turn_id, sentence, chunk_id, is_ack=is_ack
+                )
 
             if not self.is_active_turn(turn_id):
                 return
@@ -445,21 +459,21 @@ class VoiceSession:
         await self.emit_event(
             "assistant.text.done", turn_id=turn_id, text=prompt, active_turn_only=True
         )
-        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
-        queue.put_nowait(normalize_tts(prompt))
+        queue: asyncio.Queue[tuple[str, bool] | None] = asyncio.Queue(maxsize=8)
+        queue.put_nowait((normalize_tts(prompt), False))
         queue.put_nowait(None)
         await self._stream_tts(turn_id, queue)
 
     async def _run_pipeline(self, turn_id: str, final_text: str) -> None:
         """Chạy song song Producer (LLM), Consumer (TTS) và Thinking Ack qua `asyncio.TaskGroup`."""
-        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
-        first_token_event = asyncio.Event()
+        queue: asyncio.Queue[tuple[str, bool] | None] = asyncio.Queue(maxsize=8)
+        first_sentence_event = asyncio.Event()
         try:
             async with asyncio.TaskGroup() as tg:
-                tg.create_task(self._produce_llm(turn_id, queue, final_text, first_token_event))
+                tg.create_task(self._produce_llm(turn_id, queue, final_text, first_sentence_event))
                 tg.create_task(self._stream_tts(turn_id, queue))
                 tg.create_task(
-                    self._maybe_enqueue_thinking_ack(turn_id, first_token_event, queue)
+                    self._maybe_enqueue_thinking_ack(turn_id, first_sentence_event, queue)
                 )
         except* Exception as eg:
             err = eg.exceptions[0]

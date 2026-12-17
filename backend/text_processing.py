@@ -366,7 +366,7 @@ class TTSStreamer:
     @staticmethod
     def _is_table_line(text: str) -> bool:
         s = text.strip()
-        return bool(s.startswith("|") or s.endswith("|") or _TABLE_DIV_RE.search(s))
+        return "|" in s and bool(s.startswith("|") or s.endswith("|") or _TABLE_DIV_RE.search(s))
 
     def _emit_note(self, kind: str, note: str, out: list[str]) -> None:
         if kind in self._noted:

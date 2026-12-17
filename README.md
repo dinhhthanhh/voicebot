@@ -115,9 +115,9 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
 | `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
 | `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
-| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) nấc 1 chờ token đầu tiên trước khi phát câu đệm chờ (`0` để tắt)              |
+| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) nấc 1 chờ câu đầu đủ để đọc TTS trước khi phát câu đệm (`0` để tắt)           |
 | `THINKING_ACK_TEXT`                    | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."`    | Câu đệm chờ nấc 1 phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`)             |
-| `THINKING_ACK_SECOND_DELAY_SECONDS`    | `5.0`                                                      | Độ trễ bổ sung (giây) nấc 2 sau nấc 1 nếu vẫn chưa có token đầu (`0` để tắt nấc 2)          |
+| `THINKING_ACK_SECOND_DELAY_SECONDS`    | `5.0`                                                      | Độ trễ bổ sung (giây) nấc 2 sau nấc 1 nếu vẫn chưa có câu đủ để đọc (`0` để tắt nấc 2)      |
 | `THINKING_ACK_SECOND_TEXT`             | `"Hệ thống đang tra cứu tài liệu chi tiết, ..."`           | Câu đệm chờ nấc 2 phát qua TTS khi tra cứu tài liệu/tool kéo dài                            |
 | `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
 | `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
