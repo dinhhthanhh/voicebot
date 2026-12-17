@@ -76,7 +76,7 @@ sequenceDiagram
     FE->>FE: Đợi playingSources rỗng
     FE->>GW: queueNextTurn(true) -> {"type": "playback.done", "turn_id": "..."}
     GW->>VC: set_state(IDLE)
-    FE->>FE: queueNextTurn() (chờ 600 ms rồi tự turn.start, Silero VAD vẫn canh liên tục)
+    FE->>FE: queueNextTurn() (chờ 600 ms rồi tự turn.start + gửi pre-roll 416 ms, Silero VAD vẫn canh liên tục)
 ```
 
 ---
@@ -135,10 +135,9 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 
 1. **Tầng 1 — Silero VAD (từ Qwen3-ASR):** Phát `speech_started` (hủy `no_speech_task` và `smart_turn_task`) và `speech_ended` (kích hoạt đánh giá Smart Turn).
 2. **Tầng 2 — Smart Turn v3.2 ONNX (`_run_smart_turn`):** Sau `speech_ended`, chạy dự đoán theo lịch giãn dần **0.3 s → +0.7 s (1.0 s) → +1.0 s (2.0 s)** trên tối đa 8 giây cuối trong `turn_audio_buffer` (timeout suy luận `3.0 s`). Khi xác suất `prob >= 0.70`, tự động gọi `finish_turn()`.
-3. **Tầng 3 — Timeout an toàn (`is_silence_timeout` & `_watch_no_speech_timeout`):**
-   - Sau khi `turn.stt_ready == True`, nếu hoàn toàn không có tiếng nói trong `turn_no_speech_timeout_seconds` (mặc định `12.0 s`): tự động `cancel_turn()` về `IDLE`.
-   - Đã có tiếng nói nhưng im lặng vượt `smart_turn_fallback_seconds` (mặc định `5.0 s` khi có Smart Turn) hoặc `no_smart_turn_silence_seconds` (mặc định `1.5 s` khi không nạp được model Smart Turn): tự động `finish_turn()`.
-   - Phòng kẹt gói `speech_ended` khi `is_vad_speaking=True`: tự chốt sau `max(8.0, fallback * 2)` giây kể từ mốc tiếng nói/partial gần nhất.
+3. **Tầng 3 — Phân tách 2 timeout an toàn:**
+   - `_watch_no_speech_timeout()` (độc lập với tốc độ gửi frame từ client): Sau khi `turn.stt_ready == True`, nếu hoàn toàn không có tiếng nói trong `turn_no_speech_timeout_seconds` (mặc định `12.0 s`), tự động `cancel_turn()` về `IDLE`.
+   - `is_silence_timeout()` (chỉ xét khi `turn.has_speech == True`): Đã có tiếng nói nhưng im lặng vượt `smart_turn_fallback_seconds` (mặc định `5.0 s` khi có Smart Turn) hoặc `no_smart_turn_silence_seconds` (mặc định `1.5 s` khi không nạp được model Smart Turn) → tự động `finish_turn()`. Phòng kẹt gói `speech_ended` khi `is_vad_speaking=True`: tự chốt sau `max(8.0, fallback * 2)` giây kể từ mốc tiếng nói/partial gần nhất.
 
 ---
 

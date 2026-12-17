@@ -27,7 +27,8 @@ from backend.text_processing import TTSStreamer, is_filler, normalize_tts
 
 logger = logging.getLogger("voice")
 
-MAX_AUDIO_QUEUE_FRAMES = 300  # ~30 giây audio với khung PCM 100 ms
+MAX_AUDIO_FRAME_BYTES = 1_048_576  # Tối đa 1 MiB/frame khớp giới hạn Qwen3-ASR
+MAX_AUDIO_QUEUE_BYTES = 960_000    # ~30 giây audio PCM16LE 16 kHz đang chờ gửi STT
 
 
 # =============================================================================
@@ -83,11 +84,11 @@ class TurnState:
 
     turn_id: str
     audio_queue: asyncio.Queue[bytes | None] = field(default_factory=asyncio.Queue, repr=False)
+    audio_queue_bytes: int = 0
     stt_ready: bool = False
     finishing: bool = False
     has_speech: bool = False
     is_vad_speaking: bool = False
-    started_at: float = field(default_factory=time.monotonic)
     last_speech_time: float = 0.0
     last_partial_text: str = ""
     turn_audio_buffer: deque[bytes] = field(default_factory=deque)
@@ -129,6 +130,7 @@ class TurnState:
         self.cancel_task("stt_task")
         self.cancel_watchers()
         _drain_queue(self.audio_queue)
+        self.audio_queue_bytes = 0
         self.stt_ready = False
         self.finishing = False
         self.has_speech = False
@@ -468,11 +470,11 @@ class VoiceSession:
                 return
             turn.stt_ready = True
             if self.state == VoiceState.LISTENING and not turn.finishing:
-                turn.started_at = time.monotonic()
                 forward_task = self._spawn_task(self._forward_stt(stt, turn.turn_id))
                 turn.no_speech_task = self._spawn_task(self._watch_no_speech_timeout(turn.turn_id))
 
             while (chunk := await turn.audio_queue.get()) is not None:
+                turn.audio_queue_bytes = max(0, turn.audio_queue_bytes - len(chunk))
                 if not self.is_active_turn(turn.turn_id):
                     return
                 await stt.send_audio(chunk)
@@ -483,8 +485,6 @@ class VoiceSession:
                 return
 
             final_text = await self._finish_stt(turn, stt)
-            with contextlib.suppress(Exception):
-                await stt.close()
             stt = None
             await self._respond(turn.turn_id, final_text)
         except Exception as exc:
@@ -600,16 +600,9 @@ class VoiceSession:
                 await self._fail_from_exc(turn_id, exc, default_code="STT_FORWARD_ERROR")
 
     def is_silence_timeout(self) -> bool:
+        """Kiểm tra người dùng đã nói rồi nhưng im lặng vượt ngưỡng fallback."""
         turn = self.current_turn
-        if not turn:
-            return False
-        now = time.monotonic()
-        if not turn.has_speech:
-            return (
-                turn.started_at > 0
-                and (now - turn.started_at) >= settings.turn_no_speech_timeout_seconds
-            )
-        if turn.last_speech_time <= 0:
+        if not turn or not turn.has_speech or turn.last_speech_time <= 0:
             return False
         base = (
             settings.smart_turn_fallback_seconds
@@ -617,10 +610,10 @@ class VoiceSession:
             else settings.no_smart_turn_silence_seconds
         )
         timeout = max(8.0, base * 2) if turn.is_vad_speaking else base
-        return (now - turn.last_speech_time) >= timeout
+        return (time.monotonic() - turn.last_speech_time) >= timeout
 
     async def handle_audio_frame(self, pcm_data: bytes) -> None:
-        """Nhận PCM từ mic: căn chẵn byte, đệm Smart Turn, đẩy `audio_queue` và xét timeout."""
+        """Nhận PCM từ mic: kiểm tra kích thước, đệm Smart Turn, xếp `audio_queue` và xét fallback."""
         turn = self.current_turn
         even_len = len(pcm_data) & ~1
         if (
@@ -631,19 +624,36 @@ class VoiceSession:
             or even_len == 0
         ):
             return
+        if even_len > MAX_AUDIO_FRAME_BYTES:
+            await self._fail_turn(
+                "MESSAGE_TOO_LARGE",
+                "Khung âm thanh vượt quá giới hạn 1 MiB.",
+                turn_id=turn.turn_id,
+            )
+            return
+        if turn.audio_queue_bytes + even_len > MAX_AUDIO_QUEUE_BYTES:
+            logger.warning(
+                "Tràn hàng đợi audio turn [%s] (%d + %d > %d bytes).",
+                turn.turn_id,
+                turn.audio_queue_bytes,
+                even_len,
+                MAX_AUDIO_QUEUE_BYTES,
+            )
+            await self._fail_turn(
+                "AUDIO_QUEUE_OVERFLOW",
+                "Hàng đợi âm thanh bị quá tải, vui lòng thử lại.",
+                turn_id=turn.turn_id,
+            )
+            return
 
         pcm = pcm_data[:even_len]
         if services.smart_turn_detector.is_ready:
             turn.buffer_audio(pcm)
-        if turn.audio_queue.qsize() < MAX_AUDIO_QUEUE_FRAMES:
-            turn.audio_queue.put_nowait(pcm)
+        turn.audio_queue_bytes += even_len
+        turn.audio_queue.put_nowait(pcm)
 
-        if turn.stt_ready and self.is_silence_timeout():
-            if not turn.has_speech:
-                logger.info("Hết thời gian chờ giọng nói turn [%s], đưa về IDLE.", turn.turn_id)
-                await self.cancel_turn(turn.turn_id)
-            else:
-                await self.finish_turn(turn.turn_id)
+        if turn.stt_ready and turn.has_speech and self.is_silence_timeout():
+            await self.finish_turn(turn.turn_id)
 
     # --- F. Điều khiển vòng đời Turn, Barge-in & Tiếp nhận Event WebSocket ---
     async def _open_listening_turn(self, *, emit_stop_playback: bool = False) -> None:

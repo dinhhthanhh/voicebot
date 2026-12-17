@@ -30,7 +30,10 @@
         "LLM_STREAM_ERROR",
         "TTS_TIMEOUT",
         "TTS_CONNECTION_ERROR",
+        "TTS_EMPTY_AUDIO",
+        "TTS_INVALID_AUDIO",
         "TTS_STREAM_ERROR",
+        "AUDIO_QUEUE_OVERFLOW",
     ]);
     const isRetryableError = (code) => Boolean(code && (RETRYABLE_ERROR_CODES.has(code) || /^HTTP_(429|5\d\d)$/.test(code)));
 
@@ -99,8 +102,6 @@
     }
 
     function resolveWsUrl() {
-        const fromQuery = new URLSearchParams(location.search).get("ws");
-        if (fromQuery) return fromQuery;
         if (typeof window.VOICEBOT_WS_URL === "string" && window.VOICEBOT_WS_URL.trim()) {
             return window.VOICEBOT_WS_URL.trim();
         }
@@ -271,28 +272,34 @@
         refreshState();
     }
 
-    function handleBargeIn(preRollPcm, metrics) {
-        if (!canBargeIn()) return false;
+    function sendPreRollPcm(preRollPcm) {
+        if (!isWsOpen() || !preRollPcm || preRollPcm.byteLength < 2) return;
+        const evenLen = preRollPcm.byteLength - (preRollPcm.byteLength % 2);
+        for (let offset = 0; offset < evenLen; offset += PCM_FRAME_BYTES) {
+            ws.send(preRollPcm.slice(offset, Math.min(offset + PCM_FRAME_BYTES, evenLen)));
+        }
+    }
 
-        const targetTurnId = currentTurnId;
+    function openTurnWithPreRoll(eventPayload, preRollPcm = null) {
+        clearAutoListen();
         audio.cancelFlush();
-        ignoredTurnId = targetTurnId;
+        ignoredTurnId = currentTurnId;
         currentTurnId = null;
         waitingForListening = true;
-        recording = true;
+        recording = Boolean(preRollPcm);
+        sendJson(eventPayload);
+        if (preRollPcm) sendPreRollPcm(preRollPcm);
+        buttonsRow?.classList.add("in-call");
+        refreshState();
+    }
 
+    function handleBargeIn(preRollPcm, metrics) {
+        if (!canBargeIn()) return false;
+        const targetTurnId = currentTurnId;
         stopPlayback();
         setPlaceholder(youBox, "Đang nghe...");
-        refreshState();
-
         log(`Phát hiện Barge-in (turn=${targetTurnId || "none"}, metrics=${JSON.stringify(metrics || {})})`);
-        sendJson({ type: "turn.interrupt", turn_id: targetTurnId });
-        if (isWsOpen() && preRollPcm && preRollPcm.byteLength >= 2) {
-            const evenLen = preRollPcm.byteLength - (preRollPcm.byteLength % 2);
-            for (let offset = 0; offset < evenLen; offset += PCM_FRAME_BYTES) {
-                ws.send(preRollPcm.slice(offset, Math.min(offset + PCM_FRAME_BYTES, evenLen)));
-            }
-        }
+        openTurnWithPreRoll({ type: "turn.interrupt", turn_id: targetTurnId }, preRollPcm);
         return true;
     }
 
@@ -316,7 +323,7 @@
         autoListenTimer = setTimeout(() => {
             autoListenTimer = null;
             if (callActive && !recording && !waitingForListening && (serverState === "idle" || serverState === "speaking")) {
-                startListeningTurn();
+                startListeningTurn({ includePreRoll: true });
             }
         }, 600);
     }
@@ -340,16 +347,9 @@
         buttonsRow?.classList.remove("in-call");
     }
 
-    function startListeningTurn() {
-        clearAutoListen();
-        audio.cancelFlush();
-        ignoredTurnId = currentTurnId;
-        currentTurnId = null;
-        waitingForListening = true;
-        recording = false;
-        sendJson({ type: "turn.start" });
-        buttonsRow?.classList.add("in-call");
-        refreshState();
+    function startListeningTurn({ includePreRoll = false } = {}) {
+        const preRollPcm = includePreRoll ? audio.takePreRollPcm() : null;
+        openTurnWithPreRoll({ type: "turn.start" }, preRollPcm);
     }
 
     btnTalk.onclick = async () => {

@@ -150,7 +150,7 @@ MVP.
     -   `VoiceSession.interrupt_turn()` bỏ qua `turn.interrupt` nếu
         phiên đang ở `listening` hoặc `error` (hoặc lệch `turn_id`).
     -   Khi hợp lệ, backend gọi `_open_listening_turn(emit_stop_playback=True)`:
-        tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất (`MAX_AUDIO_QUEUE_FRAMES = 300`),
+        tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất giới hạn theo dung lượng thực tế (`MAX_AUDIO_FRAME_BYTES = 1 MiB`, `MAX_AUDIO_QUEUE_BYTES = 960_000` bytes; vượt ngưỡng sẽ báo `MESSAGE_TOO_LARGE` / `AUDIO_QUEUE_OVERFLOW` thay vì bỏ âm thầm),
         hủy toàn bộ `active_tasks` của lượt cũ mà không đóng WebSocket hay xóa `history` trước đó,
         phát `playback.stop` cho lượt cũ, chuyển `voice.state("listening")` mang `turn_id` mới
         và khởi chạy `_run_stt_turn(new_turn)`.
@@ -281,7 +281,7 @@ Request body do `services.tts_stream()` gửi:
 }
 ```
 
-Response trả stream WAV (thường `48 kHz`, `pcm_s16le`, `mono`). Adapter `services.tts_stream(text)` là async generator trực tiếp bóc header RIFF/WAVE và đọc `sample_rate` thực tế từ chunk `fmt ` qua `_strip_wav_header()` (hỗ trợ cả extended WAV chunks), đồng thời giữ `leftover` 1 byte giữa các chunk để đảm bảo mỗi cặp `(pcm_chunk, sample_rate)` truyền về `voice.py` đều là raw PCM 16-bit chẵn byte.
+Response trả stream WAV (thường `48 kHz`, `pcm_s16le`, `mono`). Adapter `services.tts_stream(text)` tách header RIFF/WAVE và đọc `sample_rate` thực tế từ chunk `fmt ` qua `_strip_wav_header()` + `_iter_wav_pcm()` (hỗ trợ cả extended WAV chunks), giữ `leftover` 1 byte giữa các chunk để đảm bảo mỗi cặp `(pcm_chunk, sample_rate)` đều là raw PCM 16-bit chẵn byte, và báo `TTSError` (`TTS_INVALID_AUDIO` / `TTS_EMPTY_AUDIO`) nếu dịch vụ trả header bị cắt hoặc stream audio rỗng.
 
 ## 6. Smart Turn v3.2
 

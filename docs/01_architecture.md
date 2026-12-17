@@ -82,15 +82,15 @@ flowchart TD
     AppJS -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
     WS -- "message['bytes']" --> AudioFrame["handle_audio_frame(pcm_data) (voice.py)"]
 
-    AudioFrame --> Check{"State == LISTENING,\nnot finishing & >= 2 bytes?"}
-    Check -- "Không" --> Drop["Bỏ qua"]
+    AudioFrame --> Check{"State == LISTENING,\nnot finishing & 2 B..1 MiB?"}
+    Check -- "Không hợp lệ / > 1 MiB" --> Drop["Bỏ qua hoặc báo MESSAGE_TOO_LARGE"]
     Check -- "Đúng (căn chẵn 2 byte)" --> BufST["1. turn.buffer_audio(pcm)\n(đệm vòng ~8s nếu Smart Turn ready)"]
 
-    BufST --> QueuePCM["2. turn.audio_queue.put_nowait(pcm)\n(FIFO tối đa MAX_AUDIO_QUEUE_FRAMES = 300,\n_run_stt_turn đọc tuần tự -> stt.send_audio)"]
+    BufST --> QueuePCM["2. Kiểm tra MAX_AUDIO_QUEUE_BYTES = 960 KB\nđầy -> AUDIO_QUEUE_OVERFLOW, đủ -> put_nowait(pcm)"]
 
-    QueuePCM --> Timeout{"3. turn.stt_ready và\nis_silence_timeout()?"}
-    Timeout -- "Không có speech >= 12s" --> CancelIdle["cancel_turn() -> IDLE"]
+    QueuePCM --> Timeout{"3. turn.stt_ready, has_speech\nvà is_silence_timeout()?"}
     Timeout -- "Đã ngừng nói >= fallback" --> FinishFallback["finish_turn() -> THINKING"]
+    NoteNoSpeech["_watch_no_speech_timeout() độc lập\n(không có speech >= 12s -> cancel_turn -> IDLE)"]
 ```
 
 ### C. Sự kiện từ STT Server (Partial, Silero VAD & Smart Turn)

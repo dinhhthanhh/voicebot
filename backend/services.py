@@ -437,6 +437,31 @@ def _strip_wav_header(buf: bytearray) -> tuple[int | None, int]:
     return (0, default_sr) if buf_len > 65536 else (None, sample_rate)
 
 
+async def _iter_wav_pcm(resp: httpx.Response) -> AsyncIterator[tuple[bytes, int]]:
+    """Tách header WAV, căn chẵn PCM 16-bit và báo lỗi nếu stream rỗng hoặc header bị cắt."""
+    header_parsed, header_buf, leftover = False, bytearray(), b""
+    sample_rate, yielded = settings.tts_sample_rate, False
+    async for raw_chunk in resp.aiter_bytes():
+        if not header_parsed:
+            header_buf.extend(raw_chunk)
+            data_offset, sample_rate = _strip_wav_header(header_buf)
+            if data_offset is None:
+                continue
+            raw_chunk = bytes(header_buf[data_offset:])
+            header_buf.clear()
+            header_parsed = True
+        pcm = leftover + raw_chunk
+        even_len = len(pcm) & ~1
+        leftover = pcm[even_len:]
+        if even_len:
+            yielded = True
+            yield pcm[:even_len], sample_rate
+    if not header_parsed and header_buf:
+        raise TTSError("ZeroTTS trả về header WAV không hợp lệ.", code="TTS_INVALID_AUDIO")
+    if not yielded:
+        raise TTSError("ZeroTTS trả về luồng âm thanh rỗng.", code="TTS_EMPTY_AUDIO")
+
+
 async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]:
     """Gọi ZeroTTS HTTP stream, tách WAV header và yield `(even_pcm_bytes, sample_rate)`."""
     if not settings.tts_base_url:
@@ -458,22 +483,8 @@ async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]:
                     f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}",
                     code=f"HTTP_{resp.status_code}",
                 )
-            header_parsed, header_buf, leftover = False, bytearray(), b""
-            sample_rate = settings.tts_sample_rate
-            async for raw_chunk in resp.aiter_bytes():
-                if not header_parsed:
-                    header_buf.extend(raw_chunk)
-                    data_offset, sample_rate = _strip_wav_header(header_buf)
-                    if data_offset is None:
-                        continue
-                    raw_chunk = bytes(header_buf[data_offset:])
-                    header_buf.clear()
-                    header_parsed = True
-                pcm = leftover + raw_chunk
-                even_len = len(pcm) & ~1
-                leftover = pcm[even_len:]
-                if even_len:
-                    yield pcm[:even_len], sample_rate
+            async for item in _iter_wav_pcm(resp):
+                yield item
     except httpx.TimeoutException as exc:
         raise TTSError(
             f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT"

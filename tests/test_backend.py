@@ -379,6 +379,23 @@ async def test_tts_stream_strips_wav_header_and_aligns_16bit_chunks(
     assert raw_out == expected_raw
     assert [item async for item in services.tts_stream("   ")] == []
 
+    # HTTP 200 nhưng body rỗng, WAV chỉ có header hoặc WAV header bị cắt phải báo TTSError
+    _mock_http_stream(monkeypatch, chunks=[])
+    with pytest.raises(services.TTSError) as empty_exc:
+        [item async for item in services.tts_stream("Xin chào")]
+    assert empty_exc.value.code == "TTS_EMPTY_AUDIO"
+
+    header_only_wav = b"RIFF" + len(body).to_bytes(4, "little") + body
+    _mock_http_stream(monkeypatch, chunks=[header_only_wav])
+    with pytest.raises(services.TTSError) as hdr_only_exc:
+        [item async for item in services.tts_stream("Xin chào")]
+    assert hdr_only_exc.value.code == "TTS_EMPTY_AUDIO"
+
+    _mock_http_stream(monkeypatch, chunks=[b"RIFF\x24\x00\x00\x00WAVEfmt "])
+    with pytest.raises(services.TTSError) as trunc_exc:
+        [item async for item in services.tts_stream("Xin chào")]
+    assert trunc_exc.value.code == "TTS_INVALID_AUDIO"
+
 
 def test_smart_turn_detector_sync_predict():
     unloaded = services.SmartTurnDetector(model_path="non_existent_model.onnx")
@@ -601,8 +618,8 @@ async def test_no_speech_timeout_and_post_speech_silence_fallback(
     turn_1 = session.current_turn
     assert turn_1 is not None and turn_1.stt_ready is False
 
-    # Khi STT chưa sẵn sàng (`stt_ready=False`), quá hạn `started_at` vẫn không tự hủy lượt
-    turn_1.started_at = time.monotonic() - 10.0
+    # Khi STT chưa sẵn sàng (`stt_ready=False`), kể cả quá 0.06s vẫn chưa kích hoạt no-speech timeout
+    await asyncio.sleep(0.08)
     await session.handle_audio_frame(b"\x00\x00" * 160)
     assert session.state == VoiceState.LISTENING
 
@@ -923,3 +940,40 @@ async def test_cancel_turn_and_gateway_ws_routing(monkeypatch: pytest.MonkeyPatc
     assert session.current_turn is None
     assert fake_stt.closed is True
     await session.close()
+
+
+@pytest.mark.anyio
+async def test_audio_frame_size_limit_and_queue_byte_overflow(monkeypatch: pytest.MonkeyPatch):
+    connect_gate = asyncio.Event()
+    fake_stt = _FakeSTTClient()
+
+    async def gated_connect(*_args: Any) -> _FakeSTTClient:
+        await connect_gate.wait()
+        return fake_stt
+
+    monkeypatch.setattr(services.STTClient, "connect", staticmethod(gated_connect))
+
+    # Case 1: Frame vượt quá 1 MiB -> MESSAGE_TOO_LARGE
+    session, events, _chunks = _make_session()
+    await session.handle_event({"type": "turn.start"})
+    await session.handle_audio_frame(b"\x01\x00" * (voice.MAX_AUDIO_FRAME_BYTES // 2 + 1))
+    assert session.state == VoiceState.ERROR
+    assert any(
+        e["type"] == "session.error" and e["code"] == "MESSAGE_TOO_LARGE" for e in events
+    )
+    await session.close()
+
+    # Case 2: Tổng dung lượng audio_queue vượt MAX_AUDIO_QUEUE_BYTES -> AUDIO_QUEUE_OVERFLOW
+    monkeypatch.setattr(voice, "MAX_AUDIO_QUEUE_BYTES", 6400)
+    session2, events2, _chunks2 = _make_session("sess_overflow")
+    await session2.handle_event({"type": "turn.start"})
+    await session2.handle_audio_frame(b"\x01\x00" * 1600)  # 3200 B
+    await session2.handle_audio_frame(b"\x02\x00" * 1600)  # 6400 B (vừa khít)
+    assert session2.state == VoiceState.LISTENING
+    await session2.handle_audio_frame(b"\x03\x00" * 1600)  # 9600 B > 6400 B -> overflow
+    assert session2.state == VoiceState.ERROR
+    assert any(
+        e["type"] == "session.error" and e["code"] == "AUDIO_QUEUE_OVERFLOW" for e in events2
+    )
+    connect_gate.set()
+    await session2.close()

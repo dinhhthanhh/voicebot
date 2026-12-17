@@ -357,6 +357,13 @@ registerProcessor("mic-processor", MicProcessor);
             return pcm;
         }
 
+        function takePreRollPcm() {
+            const pcm = extractPreRollPcm();
+            streamFill = 0;
+            sileroVad.resetPlaybackRef();
+            return pcm;
+        }
+
         function resetAudioBuffers() {
             ringWrite = 0;
             ringCount = 0;
@@ -393,7 +400,7 @@ registerProcessor("mic-processor", MicProcessor);
                 if (done) return;
                 done = true;
                 cancelFlush();
-                if (tailSamples?.length) appendToStream(tailSamples, false);
+                if (tailSamples?.length) appendToStream(tailSamples, false, true);
                 if (streamFill > 0) {
                     const pcm = encodeInt16Buffer(streamBuf, streamFill);
                     streamFill = 0;
@@ -406,7 +413,7 @@ registerProcessor("mic-processor", MicProcessor);
             flushTimer = setTimeout(() => finish(null), FLUSH_FALLBACK_MS);
         }
 
-        function appendToStream(samples, writePreRoll = true) {
+        function appendToStream(samples, writePreRoll = true, expectingFlush = false) {
             for (let i = 0; i < samples.length; i++) {
                 const i16 = floatToInt16(samples[i]);
                 if (writePreRoll) {
@@ -418,7 +425,7 @@ registerProcessor("mic-processor", MicProcessor);
                 if (streamFill === STREAM_CHUNK_SAMPLES) {
                     const pcm = encodeInt16Buffer(streamBuf, STREAM_CHUNK_SAMPLES);
                     streamFill = 0;
-                    onPcm(pcm, false);
+                    onPcm(pcm, expectingFlush);
                 }
             }
         }
@@ -722,6 +729,7 @@ registerProcessor("mic-processor", MicProcessor);
             releaseMic,
             flush,
             cancelFlush,
+            takePreRollPcm,
             setSampleRate: (sr) => { if (sr) ttsSampleRate = sr; },
             playPcm,
             stopPlayback,
