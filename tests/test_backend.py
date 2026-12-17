@@ -17,6 +17,9 @@ from pydantic import ValidationError
 from backend import main, services, voice
 from backend.config import Settings, get_settings, settings
 from backend.text_processing import (
+    CHART_NOTE,
+    IMAGE_NOTE,
+    TABLE_NOTE,
     TTSStreamer,
     clean_md,
     is_filler,
@@ -145,6 +148,7 @@ def test_config_validation_bounds_and_split_tts_guard():
         {"smart_turn_max_workers": 0},
         {"turn_no_speech_timeout_seconds": 0},
         {"thinking_ack_delay_seconds": -0.1},
+        {"thinking_ack_second_delay_seconds": -0.1},
     ):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **bad_kwargs)
@@ -240,6 +244,42 @@ def test_tts_streamer_streams_full_response_without_capping():
     out = full_streamer.feed(" ".join(sentences)) + full_streamer.flush()
     assert len(out) == 10
     assert "thứ mười" in out[-1]
+
+
+def test_tts_streamer_replaces_tables_charts_and_images_with_screen_notes():
+    md_reply = (
+        "Bảng giá tham khảo như sau:\n"
+        "| Khối lượng | Nội tỉnh | Liên tỉnh |\n"
+        "| :--- | :--- | :--- |\n"
+        "| 0 - 500g | 15.000đ | 25.000đ |\n"
+        "| 500g - 1kg | 20.000đ | 30.000đ |\n"
+        "Sơ đồ quy trình gửi hàng:\n"
+        "```mermaid\n"
+        "flowchart TD\n"
+        "A[Tạo đơn. Nhập mã] --> B[Gửi bưu cục]\n"
+        "```\n"
+        "![Ảnh đóng gói 1](https://vnpost.vn/a.png)\n"
+        "![Ảnh đóng gói 2](https://vnpost.vn/b.png)\n"
+        "Bạn có thể mang hàng ra bưu cục gần nhất nhé."
+    )
+    streamer = TTSStreamer(min_chars=4)
+    # Stream theo từng đoạn nhỏ giống token LLM thực tế
+    out: list[str] = []
+    for i in range(0, len(md_reply), 11):
+        out.extend(streamer.feed(md_reply[i : i + 11]))
+    out.extend(streamer.flush())
+
+    joined = " ".join(out)
+    assert "Bảng giá tham khảo như sau:" in joined
+    assert "Sơ đồ quy trình gửi hàng:" in joined
+    assert "Bạn có thể mang hàng ra bưu cục gần nhất nhé." in joined
+    assert out.count(TABLE_NOTE) == 1
+    assert out.count(CHART_NOTE) == 1
+    assert out.count(IMAGE_NOTE) == 1
+    # Không đọc ô bảng hay mã Mermaid thành tiếng
+    assert "Khối lượng" not in joined
+    assert "mermaid" not in joined.lower()
+    assert "flowchart" not in joined.lower()
 
 
 # =============================================================================
@@ -1165,3 +1205,39 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     assert events3[0]["type"] == "playback.stop" and events3[0]["turn_id"] == turn_3.turn_id
     assert session3.current_turn is not None and session3.current_turn.turn_id != turn_3.turn_id
     await session3.close()
+
+    # Case 5: Mipo chờ rất lâu -> phát đủ 2 nấc câu đệm rồi nối tiếp câu trả lời thật (không lưu ack)
+    two_stage_cfg = Settings(
+        _env_file=None,
+        thinking_ack_delay_seconds=0.03,
+        thinking_ack_second_delay_seconds=0.04,
+    )
+    monkeypatch.setattr(voice, "settings", two_stage_cfg)
+    stt_5 = _FakeSTTClient(final_text="Tra cứu quy định gửi pin")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_5))
+    )
+    tts_calls.clear()
+
+    async def very_slow_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        await asyncio.sleep(0.14)
+        yield "Pin rời cần đóng gói chống chập cực theo quy định."
+
+    monkeypatch.setattr(services, "llm_stream", very_slow_llm)
+    monkeypatch.setattr(services, "tts_stream", record_tts)
+    session5, events5, _chunks5 = _make_session("sess_ack_2stage")
+    await session5.handle_event({"type": "turn.start"})
+    turn_5 = session5.current_turn
+    assert turn_5 is not None
+    await _wait_until(lambda: turn_5.stt_ready is True)
+    await session5.handle_event({"type": "turn.finish", "turn_id": turn_5.turn_id})
+    await _wait_until(lambda: turn_5.stt_task is None, timeout=1.0)
+
+    assert len(tts_calls) == 3
+    assert tts_calls[0] == normalize_tts(two_stage_cfg.thinking_ack_text)
+    assert tts_calls[1] == normalize_tts(two_stage_cfg.thinking_ack_second_text)
+    assert "pin rời" in tts_calls[2].lower()
+    text_done_5 = [e["text"] for e in events5 if e["type"] == "assistant.text.done"]
+    assert text_done_5 == ["Pin rời cần đóng gói chống chập cực theo quy định."]
+    assert len(session5.history) == 2
+    await session5.close()

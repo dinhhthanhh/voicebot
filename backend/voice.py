@@ -388,15 +388,21 @@ class VoiceSession:
         first_token_event: asyncio.Event,
         queue: asyncio.Queue[str | None],
     ) -> None:
-        """Phát câu đệm ngắn qua TTS nếu LLM/Mipo chờ lâu hơn ngưỡng mới có token đầu tiên."""
-        delay = settings.thinking_ack_delay_seconds
-        if delay <= 0 or not settings.thinking_ack_text.strip():
-            return
-        try:
-            await asyncio.wait_for(first_token_event.wait(), timeout=delay)
-        except TimeoutError:
-            if not first_token_event.is_set() and self.is_active_turn(turn_id):
-                await queue.put(normalize_tts(settings.thinking_ack_text))
+        """Phát tối đa 2 nấc câu đệm chờ qua TTS nếu LLM/Mipo chờ lâu mới có token đầu tiên."""
+        stages = (
+            (settings.thinking_ack_delay_seconds, settings.thinking_ack_text),
+            (settings.thinking_ack_second_delay_seconds, settings.thinking_ack_second_text),
+        )
+        for delay, text in stages:
+            if delay <= 0 or not text.strip():
+                break
+            try:
+                await asyncio.wait_for(first_token_event.wait(), timeout=delay)
+                return
+            except TimeoutError:
+                if first_token_event.is_set() or not self.is_active_turn(turn_id):
+                    return
+                await queue.put(normalize_tts(text))
 
     async def _stream_sentence_audio(self, turn_id: str, sentence: str, chunk_id: int) -> int:
         async with _closing_stream(services.tts_stream(sentence)) as tts_gen:

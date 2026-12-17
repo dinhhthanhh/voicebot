@@ -21,7 +21,8 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
   - Làm sạch các link Markdown (`[text](url)` → `text`) và rút gọn URL trần thành tên miền (`https://vnpost.vn/...` → `vnpost.vn`).
   - Xóa các ký hiệu định dạng văn bản inline (`*`, `_`, `` ` ``, `~`, `#`) và các dấu đầu dòng (bullet points: `-`, `*`, `+`, `•`, `1.`, `1)`) để câu thoại được phát âm tự nhiên.
 - **Bộ lọc luồng LLM (`TTSStreamer` trong `text_processing.py`):**
-  - **Tách câu thời gian thực:** Nhận diện ranh giới câu tự nhiên theo dấu ngắt câu (`.`, `!`, `?`, `…`, xuống dòng), bỏ qua các từ viết tắt phổ biến (`TP.`, tên viết tắt `A.`, `v.v.`, số thứ tự `1.`), gộp câu quá ngắn (`< 8` ký tự) và đọc trọn vẹn toàn bộ nội dung trả lời (tự chia nhỏ đoạn dài ≤ 450 ký tự cho Zero-TTS; người dùng có thể ngắt lời bất cứ lúc nào qua Barge-in).
+  - **Tách câu thời gian thực & đọc trọn vẹn văn xuôi:** Nhận diện ranh giới câu tự nhiên theo dấu ngắt câu (`.`, `!`, `?`, `…`, xuống dòng), bỏ qua các từ viết tắt phổ biến (`TP.`, tên viết tắt `A.`, `v.v.`, số thứ tự `1.`), gộp câu quá ngắn (`< 8` ký tự) và chia đoạn ≤ 450 ký tự cho Zero-TTS (người dùng có thể ngắt lời bất cứ lúc nào qua Barge-in).
+  - **Lọc bảng, biểu đồ & hình ảnh cho kênh thoại:** Màn hình vẫn hiển thị nguyên bản 100%, còn kênh thoại tự bỏ qua bảng Markdown, khối biểu đồ/mã ```` ```...``` ```` và ảnh `![...](...)`, thay bằng câu nhắc ngắn gọn (tối đa 1 lần/lượt) như *"Bảng thông tin chi tiết đã được hiển thị trên màn hình."*
 - **Hậu xử lý văn bản đọc TTS (`normalize_tts` trong `text_processing.py`):**
   - Chuẩn hóa số điện thoại (hotline, quốc tế +84, số nội hạt), ngày tháng & khoảng ngày (phân biệt với khoảng thời gian/giá trị như `2-3 ngày`, `15.000đ - 20.000đ`), dịch vụ `24/7` (*"hai tư trên bảy"*), phân số/ngõ ngách `10/2`.
   - Đọc chuẩn tiền tệ (`đồng`, `tỷ`, `nghìn`), phân tách hàng nghìn, số thập phân (*"không phẩy..."*), đơn vị đo (`km`, `kg`, `cm`, `m²`, `l`...), thuật ngữ ngắn (`5G`, `4K`) và đánh vần mã vận đơn (`VN123456789VN`).
@@ -114,8 +115,10 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
 | `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
 | `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
-| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) chờ token đầu tiên trước khi phát câu đệm chờ (`0` để tắt)                    |
-| `THINKING_ACK_TEXT`                    | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."`    | Nội dung câu đệm chờ phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`)          |
+| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) nấc 1 chờ token đầu tiên trước khi phát câu đệm chờ (`0` để tắt)              |
+| `THINKING_ACK_TEXT`                    | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."`    | Câu đệm chờ nấc 1 phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`)             |
+| `THINKING_ACK_SECOND_DELAY_SECONDS`    | `5.0`                                                      | Độ trễ bổ sung (giây) nấc 2 sau nấc 1 nếu vẫn chưa có token đầu (`0` để tắt nấc 2)          |
+| `THINKING_ACK_SECOND_TEXT`             | `"Hệ thống đang tra cứu tài liệu chi tiết, ..."`           | Câu đệm chờ nấc 2 phát qua TTS khi tra cứu tài liệu/tool kéo dài                            |
 | `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
 | `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
 | `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                                      | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận                                     |

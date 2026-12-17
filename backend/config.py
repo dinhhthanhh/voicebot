@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     turn_no_speech_timeout_seconds: float = Field(default=12.0, gt=0)
     thinking_ack_delay_seconds: float = Field(default=2.5, ge=0.0)
     thinking_ack_text: str = "Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."
+    thinking_ack_second_delay_seconds: float = Field(default=5.0, ge=0.0)
+    thinking_ack_second_text: str = (
+        "Hệ thống đang tra cứu tài liệu chi tiết, bạn vui lòng chờ thêm vài giây nữa nhé."
+    )
 
     # --- Smart Turn ---
     smart_turn_model_path: Path = _ROOT_DIR / "models" / "smart-turn-v3.2-cpu.onnx"

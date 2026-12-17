@@ -337,6 +337,10 @@ def split_tts(text: str, limit: int | None = None) -> list[str]:
 # =============================================================================
 # 4. Bộ đệm tách câu từ LLM Streaming cho TTS (TTSStreamer)
 # =============================================================================
+TABLE_NOTE = "Bảng thông tin chi tiết đã được hiển thị trên màn hình."
+CHART_NOTE = "Biểu đồ chi tiết đã được hiển thị trên màn hình."
+IMAGE_NOTE = "Hình ảnh minh họa đã được hiển thị trên màn hình."
+_IMAGE_MD_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 _SENT_SPLIT_RE = re.compile(
     r"(?<!\b[Tt][PpXxTt]\.)"                     # Tránh cắt nhầm tại TP., TX., TT.
     r"(?<!\b[A-Z]\.)(?<!\bv\.v\.)(?<!\.\.)"      # Tránh cắt nhầm tại tên viết tắt, "v.v." và "..."
@@ -352,21 +356,57 @@ class TTSStreamer:
         self.min_chars = min_chars if min_chars is not None else settings.tts_min_chars
         self.buf = ""
         self.hold = ""
+        self._in_code_block = False
+        self._noted: set[str] = set()
 
     @staticmethod
     def _format(sentences: list[str]) -> list[str]:
         return [chunk for s in sentences for chunk in split_tts(normalize_tts(s))]
 
-    def _emit(self, text: str, out: list[str], end: bool = False) -> None:
-        cleaned = clean_md(text)
-        if not any(c.isalnum() for c in cleaned):
+    @staticmethod
+    def _is_table_line(text: str) -> bool:
+        s = text.strip()
+        return bool(s.startswith("|") or s.endswith("|") or _TABLE_DIV_RE.search(s))
+
+    def _emit_note(self, kind: str, note: str, out: list[str]) -> None:
+        if kind in self._noted:
             return
+        self._noted.add(kind)
         if self.hold:
-            cleaned, self.hold = f"{self.hold} {cleaned}", ""
-        if not end and len(cleaned) < self.min_chars:
-            self.hold = cleaned
+            out.append(self.hold)
+            self.hold = ""
+        out.append(note)
+
+    def _handle_block(self, text: str, out: list[str]) -> bool:
+        stripped = text.strip()
+        if self._in_code_block:
+            if "```" in stripped:
+                self._in_code_block = False
+            return True
+        if stripped.startswith("```"):
+            self._emit_note("chart", CHART_NOTE, out)
+            if stripped.count("```") == 1:
+                self._in_code_block = True
+            return True
+        if self._is_table_line(stripped):
+            self._emit_note("table", TABLE_NOTE, out)
+            return True
+        return False
+
+    def _emit(self, text: str, out: list[str], end: bool = False) -> None:
+        if self._handle_block(text, out):
             return
-        out.append(cleaned)
+        has_image = bool(_IMAGE_MD_RE.search(text))
+        cleaned = clean_md(text)
+        if any(c.isalnum() for c in cleaned):
+            if self.hold:
+                cleaned, self.hold = f"{self.hold} {cleaned}", ""
+            if not end and len(cleaned) < self.min_chars:
+                self.hold = cleaned
+            else:
+                out.append(cleaned)
+        if has_image:
+            self._emit_note("image", IMAGE_NOTE, out)
 
     def flush(self) -> list[str]:
         out: list[str] = []
