@@ -176,10 +176,12 @@ def test_normalize_tts():
     assert "một chín không không, năm bốn năm bốn tám một" in phone_res
     assert "số điện thoại không chín một hai, ba bốn năm, sáu bảy tám" in phone_res
 
-    # Mã vận đơn S10 & mã bưu chính 5 chữ số
-    code_res = normalize_tts("Mã vận đơn EB123456789VN về mã bưu chính 12345")
+    # Mã vận đơn S10, mã không chuẩn, mã bưu chính 5 chữ số & địa chỉ dạng ngõ/ngách
+    code_res = normalize_tts("Mã vận đơn EB123456789VN, mã EMS2026 về mã bưu chính 12345 tại ngõ 12/34")
     assert "e bê, một hai ba, bốn năm sáu, bảy tám chín, vê nờ" in code_res
+    assert "e mờ ét hai không hai sáu" in code_res
     assert "một hai ba bốn năm" in code_res
+    assert "mười hai trên ba mươi bốn" in code_res
 
     # Tiền tệ, nấc cước, kích thước & số thập phân
     num_res = normalize_tts(

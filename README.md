@@ -25,7 +25,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
   - **Capping an toàn:** Giới hạn tối đa số câu (mặc định 8 câu) hoặc độ dài (mặc định 600 ký tự thoại); tự động gắn thêm câu thông báo thoại *"Phần còn lại đã được hiển thị trên màn hình."* khi đạt ngưỡng.
 - **Hậu xử lý văn bản đọc TTS (`normalize_tts` trong `text_processing.py`):**
   - Chuẩn hóa số điện thoại (hotline, quốc tế +84, số nội hạt), ngày tháng & khoảng ngày (phân biệt với khoảng thời gian/giá trị như `2-3 ngày`, `15.000đ - 20.000đ`), dịch vụ `24/7` (*"hai tư trên bảy"*), phân số/ngõ ngách `10/2`.
-  - Đọc chuẩn tiền tệ (`đồng`, `tỷ`, `nghìn`), phân tách hàng nghìn, số thập phân (*"không phẩy..."*), đơn vị đo (`km`, `kg`, `ha`, `m²`...), thuật ngữ ngắn (`5G`, `4K`) và đánh vần mã vận đơn (`VN123456789VN`).
+  - Đọc chuẩn tiền tệ (`đồng`, `tỷ`, `nghìn`), phân tách hàng nghìn, số thập phân (*"không phẩy..."*), đơn vị đo (`km`, `kg`, `cm`, `m²`, `l`...), thuật ngữ ngắn (`5G`, `4K`) và đánh vần mã vận đơn (`VN123456789VN`).
 
 ### 3. Cơ chế kết thúc lượt nói thông minh (Smart Turn & VAD)
 
