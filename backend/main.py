@@ -10,8 +10,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from backend import services
 from backend.config import settings
@@ -46,22 +45,6 @@ async def health_check() -> dict[str, Any]:
         "status": "ok",
         "smart_turn_ready": services.smart_turn_detector.is_ready,
     }
-
-
-@app.get("/models/silero_vad.onnx")
-async def get_silero_vad_model() -> FileResponse:
-    """Phục vụ model Silero VAD v5 đặt trong `models/` cho Frontend tải qua HTTP/CORS."""
-    model_path = settings.silero_vad_model_path
-    if not model_path.is_file():
-        raise HTTPException(status_code=404, detail="Không tìm thấy model silero_vad.onnx.")
-    return FileResponse(
-        model_path,
-        media_type="application/octet-stream",
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "public, max-age=86400",
-        },
-    )
 
 
 async def _handle_ws_message(session: VoiceSession, message: Mapping[str, Any]) -> None:

@@ -72,7 +72,6 @@
 
     const audio = window.createVoiceAudio({
         log,
-        getVadModelUrl: () => resolveVadModelUrl(),
         onPlaybackChange: () => {
             if (awaitingPlaybackEnd && !audio.isPlaying()) queueNextTurn(true);
             refreshState();
@@ -105,12 +104,6 @@
             return `${proto}${location.hostname}:8000/ws/voice`;
         }
         return `${proto}${location.host}/ws/voice`;
-    }
-
-    function resolveVadModelUrl() {
-        return resolveWsUrl()
-            .replace(/^ws/i, "http")
-            .replace(/\/ws\/voice(?:\?.*)?$/, "/models/silero_vad.onnx");
     }
 
     function shouldIgnoreEvent(m) {

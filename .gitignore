@@ -23,8 +23,9 @@ env/
 data/
 docs/superpowers/
 
-# ONNX model files
+# ONNX model files (giữ lại silero_vad.onnx ~2 MB đi kèm frontend/vendor/)
 *.onnx
+!frontend/vendor/silero_vad.onnx
 
 # Environment variables
 .env

@@ -83,7 +83,7 @@ sequenceDiagram
 
 ## 3. Luồng Barge-in (Ngắt lời tự nhiên khi bot đang xử lý hoặc phát tiếng)
 
-Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc gọi (không chuyển mode). Toàn bộ đường ống thu âm (`MicProcessor` inline qua `Blob URL`), vòng đệm pre-roll **416 ms** (`6656` mẫu @ 16 kHz) và **Silero VAD v5 ONNX** đều nằm gọn trong `frontend/audio.js` (tải file `models/silero_vad.onnx` từ backend qua `GET /models/silero_vad.onnx`).
+Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc gọi (không chuyển mode). Toàn bộ đường ống thu âm (`MicProcessor` inline qua `Blob URL`), vòng đệm pre-roll **416 ms** (`6656` mẫu @ 16 kHz) và **Silero VAD v5 ONNX** đều nằm gọn trong `frontend/audio.js` (tự nạp `frontend/vendor/silero_vad.onnx` ngay trên trình duyệt, không phụ thuộc backend).
 
 ```mermaid
 sequenceDiagram
@@ -125,7 +125,7 @@ sequenceDiagram
 
 1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
 2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **256 ms** (`REF_HOLD_FRAMES = 8` khung 32 ms) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 5`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
-3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Tích hợp trực tiếp trong `frontend/audio.js` (chạy trên `onnxruntime-web` WASM ở `frontend/vendor/`, tải `models/silero_vad.onnx` qua `GET /models/silero_vad.onnx`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
+3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Tích hợp trực tiếp trong `frontend/audio.js` (tự nạp `vendor/silero_vad.onnx` và `onnxruntime-web` WASM ngay trong `frontend/vendor/`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
 
 ---
 

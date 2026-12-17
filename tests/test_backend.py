@@ -12,8 +12,6 @@ from typing import Any
 
 import pytest
 import websockets
-from fastapi import HTTPException
-from fastapi.responses import FileResponse
 
 from backend import main, services, voice
 from backend.config import Settings, get_settings, settings
@@ -125,11 +123,9 @@ def test_config_prompt_and_model_path_validators():
     custom = Settings(
         llm_system_prompt="Prompt tùy chỉnh",
         smart_turn_model_path=Path("models/custom.onnx"),
-        silero_vad_model_path=Path("models/custom_vad.onnx"),
     )
     assert custom.llm_system_prompt == "Prompt tùy chỉnh"
     assert custom.smart_turn_model_path.is_absolute()
-    assert custom.silero_vad_model_path.is_absolute()
     assert len(settings.llm_system_prompt) > 20
 
 
@@ -927,21 +923,3 @@ async def test_cancel_turn_and_gateway_ws_routing(monkeypatch: pytest.MonkeyPatc
     assert session.current_turn is None
     assert fake_stt.closed is True
     await session.close()
-
-
-@pytest.mark.anyio
-async def test_get_silero_vad_model_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    fake_model = tmp_path / "silero_vad.onnx"
-    fake_model.write_bytes(b"ONNX-SILERO-TEST")
-    monkeypatch.setattr(main, "settings", Settings(silero_vad_model_path=fake_model))
-
-    resp = await main.get_silero_vad_model()
-    assert isinstance(resp, FileResponse)
-    assert Path(resp.path) == fake_model
-    assert resp.headers.get("access-control-allow-origin") == "*"
-
-    missing_model = tmp_path / "missing_vad.onnx"
-    monkeypatch.setattr(main, "settings", Settings(silero_vad_model_path=missing_model))
-    with pytest.raises(HTTPException) as exc_info:
-        await main.get_silero_vad_model()
-    assert exc_info.value.status_code == 404

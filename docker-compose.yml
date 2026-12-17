@@ -14,7 +14,6 @@ services:
       APP_HOST: "0.0.0.0"
       APP_PORT: "8000"
       SMART_TURN_MODEL_PATH: "/app/models/smart-turn-v3.2-cpu.onnx"
-      SILERO_VAD_MODEL_PATH: "/app/models/silero_vad.onnx"
     volumes:
       - ./models:/app/models:ro
     healthcheck:

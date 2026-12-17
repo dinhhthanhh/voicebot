@@ -15,6 +15,7 @@
     const VAD_CONTEXT_SAMPLES = 64;     // 64 mẫu ngữ cảnh đầu khung (64 + 512 = 576)
     const VAD_STATE_SIZE = 2 * 1 * 128; // Shape state LSTM Silero VAD v5: [2, 1, 128]
     const WASM_PATH = "vendor/";
+    const VAD_MODEL_URL = "vendor/silero_vad.onnx";
 
     // 1) Ngưỡng xác suất giọng người từ Silero VAD v5 (0.0 -> 1.0)
     //    - Giảm = nhạy hơn; tăng = lọc tạp âm chặt hơn
@@ -123,18 +124,17 @@ registerProcessor("mic-processor", MicProcessor);
     // Silero VAD v5 ONNX (WASM) + cổng chống vọng loa
     // =========================================================================
     let sharedVadSessionPromise = null;
-    let sharedVadModelUrl = null;
 
-    async function loadSharedVadSession(modelUrl, log) {
-        if (sharedVadSessionPromise && sharedVadModelUrl === modelUrl) return sharedVadSessionPromise;
-        sharedVadModelUrl = modelUrl;
+    async function loadSharedVadSession(log) {
+        if (sharedVadSessionPromise) return sharedVadSessionPromise;
         sharedVadSessionPromise = (async () => {
             if (typeof window.ort === "undefined") {
                 throw new Error("Chưa nạp onnxruntime-web (vendor/ort.wasm.min.js).");
             }
             window.ort.env.wasm.numThreads = 1;
             window.ort.env.wasm.wasmPaths = new URL(WASM_PATH, window.location.href).href;
-            log(`Đang nạp model Silero VAD v5 (${modelUrl})...`, "info");
+            const modelUrl = new URL(VAD_MODEL_URL, window.location.href).href;
+            log(`Đang nạp model Silero VAD v5 (${VAD_MODEL_URL})...`, "info");
             const session = await window.ort.InferenceSession.create(modelUrl, {
                 executionProviders: ["wasm"],
             });
@@ -142,13 +142,12 @@ registerProcessor("mic-processor", MicProcessor);
             return session;
         })().catch((err) => {
             sharedVadSessionPromise = null;
-            sharedVadModelUrl = null;
             throw err;
         });
         return sharedVadSessionPromise;
     }
 
-    function createSileroVad({ getModelUrl, log }) {
+    function createSileroVad({ log }) {
         let session = null;
         let srTensor = null;
         let stateTensor = null;
@@ -182,8 +181,7 @@ registerProcessor("mic-processor", MicProcessor);
         }
 
         async function ensureLoaded() {
-            const url = typeof getModelUrl === "function" ? getModelUrl() : "models/silero_vad.onnx";
-            session = await loadSharedVadSession(url, log);
+            session = await loadSharedVadSession(log);
             if (!srTensor) {
                 srTensor = new window.ort.Tensor("int64", BigInt64Array.from([BigInt(TARGET_SR)]), []);
             }
@@ -286,7 +284,7 @@ registerProcessor("mic-processor", MicProcessor);
     // =========================================================================
     // Quản lý Web Audio, AEC Loopback, Pre-roll & Phát PCM
     // =========================================================================
-    function createVoiceAudio({ getVadModelUrl, onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
+    function createVoiceAudio({ onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
         let audioCtx = null;
         let micStream = null;
         let micSource = null;
@@ -312,7 +310,7 @@ registerProcessor("mic-processor", MicProcessor);
         const streamBuf = new Int16Array(STREAM_CHUNK_SAMPLES + 1024);
         let streamFill = 0;
 
-        const sileroVad = createSileroVad({ getModelUrl: getVadModelUrl, log });
+        const sileroVad = createSileroVad({ log });
         const vadQueue = [];
         let vadRunning = false;
         let vadGeneration = 0;

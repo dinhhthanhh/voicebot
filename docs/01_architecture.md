@@ -15,7 +15,7 @@ Xây dựng hệ thống Voicebot tiếng Việt thời gian thực độ trễ 
 ```mermaid
 flowchart TB
     FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js / vendor/"]
-    GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /models/silero_vad.onnx, /ws/voice)"]
+    GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /ws/voice)"]
     ORCH["backend/voice.py\nVoiceSession, State Machine & Turn/Barge-in Orchestrator"]
     NLP["backend/text_processing.py\nFiller Filter, Markdown Cleaner, TTS Normalizer & TTSStreamer"]
     ADAPTER["backend/services.py\nSTTClient, llm_stream, tts_stream, SmartTurnDetector"]
@@ -131,8 +131,8 @@ flowchart TD
 ## 3. Ranh giới trách nhiệm
 
 ### 3.1 `backend/main.py` -- FastAPI & WebSocket Gateway
-- **Chịu trách nhiệm:** Khởi tạo FastAPI và `lifespan` (nạp Smart Turn ONNX khi khởi động, tắt `ThreadPoolExecutor` và `httpx.AsyncClient` khi đóng), cung cấp `/health`, `/models/silero_vad.onnx` (phục vụ file `models/silero_vad.onnx` kèm header CORS cho trình duyệt) và `/ws/voice`, giải mã JSON/binary cơ bản và định tuyến vào `VoiceSession`, đảm bảo gọi `session.close()` khi disconnect.
-- **Không chịu trách nhiệm:** Không serve giao diện static frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
+- **Chịu trách nhiệm:** Khởi tạo FastAPI và `lifespan` (nạp Smart Turn ONNX khi khởi động, tắt `ThreadPoolExecutor` và `httpx.AsyncClient` khi đóng), cung cấp `/health` và `/ws/voice`, giải mã JSON/binary cơ bản và định tuyến vào `VoiceSession`, đảm bảo gọi `session.close()` khi disconnect.
+- **Không chịu trách nhiệm:** Không serve static frontend hay model của frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
 
 ### 3.2 `backend/voice.py` -- Voice Session & Turn Orchestrator
 - **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối luồng tuyến tính trên một hàng đợi `TurnState.audio_queue` duy nhất (`_run_stt_turn` → Smart Turn → `_finish_stt` → `_respond` → LLM/TTS), xử lý Barge-in (`interrupt_turn`) giữ trọn FIFO pre-roll 400 ms, quản lý toàn bộ tác vụ nền qua tập `active_tasks` duy nhất, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
@@ -177,9 +177,9 @@ class SmartTurnDetector:
 
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
-- `vendor/`: Thư viện `onnxruntime-web` (WASM) chạy suy luận ONNX offline ngay trên trình duyệt.
-- `audio.js`: Đóng gói trọn gói lớp xử lý âm thanh (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), `AudioWorkletProcessor` (`MicProcessor` inline qua `Blob URL`, chạy 1 chế độ liên tục 512 mẫu / 32 ms @ 16 kHz + đo ref TTS ở Input 1), **Silero VAD v5 ONNX** (tải `models/silero_vad.onnx` qua `GET /models/silero_vad.onnx`, kết hợp cổng chống vọng loa `ttsRefEnv * echoFactor`), vòng đệm pre-roll ~416 ms, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
-- `app.js`: Chỉ lo UI & WebSocket — kết nối `/ws/voice` (`resolveWsUrl()`), suy ra URL model VAD (`resolveVadModelUrl()`), điều phối DOM, kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua `ignoredTurnId` và `waitingForListening`.
+- `vendor/`: Đóng gói sẵn `onnxruntime-web` (WASM) và model `silero_vad.onnx` (v5) để trình duyệt tự nạp cục bộ mà không phụ thuộc backend.
+- `audio.js`: Đóng gói trọn gói lớp xử lý âm thanh (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), `AudioWorkletProcessor` (`MicProcessor` inline qua `Blob URL`, chạy 1 chế độ liên tục 512 mẫu / 32 ms @ 16 kHz + đo ref TTS ở Input 1), **Silero VAD v5 ONNX** (tự nạp `vendor/silero_vad.onnx`, kết hợp cổng chống vọng loa `ttsRefEnv * echoFactor`), vòng đệm pre-roll ~416 ms, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
+- `app.js`: Chỉ lo UI & WebSocket — kết nối `/ws/voice` (`resolveWsUrl()`), điều phối DOM, kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua `ignoredTurnId` và `waitingForListening`.
 
 ## 4. Quản lý Session và Turn
 

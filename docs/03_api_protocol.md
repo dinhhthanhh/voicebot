@@ -136,7 +136,7 @@ MVP.
 ### 2.5 Cơ chế Barge-in, Pre-roll và lọc sự kiện lượt cũ
 
 -   **Thu âm liên tục & nhận diện Barge-in bằng Silero VAD v5 (`frontend/audio.js`):**
-    AudioWorklet `MicProcessor` (đăng ký inline qua `Blob URL` trong `audio.js`) chỉ chạy **một chế độ liên tục duy nhất** (không chuyển mode), xuất khung `32 ms` (`512` mẫu @ 16 kHz) kèm mức năng lượng loa tham chiếu (Input 1). `audio.js` luôn giữ vòng đệm pre-roll `416 ms` (`6656` mẫu) và chạy model **Silero VAD v5 ONNX** (tải `models/silero_vad.onnx` từ backend qua `GET /models/silero_vad.onnx` với header CORS, chạy trên `onnxruntime-web` WASM trong `frontend/vendor/`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`).
+    AudioWorklet `MicProcessor` (đăng ký inline qua `Blob URL` trong `audio.js`) chỉ chạy **một chế độ liên tục duy nhất** (không chuyển mode), xuất khung `32 ms` (`512` mẫu @ 16 kHz) kèm mức năng lượng loa tham chiếu (Input 1). `audio.js` luôn giữ vòng đệm pre-roll `416 ms` (`6656` mẫu) và chạy model **Silero VAD v5 ONNX** (tự nạp trực tiếp `frontend/vendor/silero_vad.onnx` trên `onnxruntime-web` WASM, không phụ thuộc backend) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`).
 -   **Thứ tự ngắt lời phía Frontend (`frontend/app.js` + `frontend/audio.js`):**
     1. Đánh dấu `ignoredTurnId = currentTurnId`, `currentTurnId = null`, bật `waitingForListening = true` và `recording = true`, rồi dừng phát loa tức thì (`stopPlayback()` xóa `pendingChunkMeta = null` và gọi `audio.stopPlayback()`).
     2. Gửi `{"type": "turn.interrupt", "turn_id": "..."}` trước.
@@ -329,7 +329,6 @@ TURN_MAX_AUDIO_BYTES=256000
 TURN_NO_SPEECH_TIMEOUT_SECONDS=12.0
 
 SMART_TURN_MODEL_PATH=models/smart-turn-v3.2-cpu.onnx
-SILERO_VAD_MODEL_PATH=models/silero_vad.onnx
 SMART_TURN_THRESHOLD=0.70
 SMART_TURN_INFERENCE_TIMEOUT_SECONDS=3.0
 SMART_TURN_FALLBACK_SECONDS=5.0
