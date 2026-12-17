@@ -60,6 +60,8 @@ voice-bot/
 │   ├── voice.py                # State machine, session, pipeline quản lý lượt thoại (turn)
 │   └── .env.example            # File mẫu cấu hình biến môi trường
 ├── frontend/                   # Giao diện Web demo
+│   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh & proxy /ws/voice
+│   ├── nginx.conf              # Cấu hình Nginx (static + WebSocket proxy tới voicebot:8000)
 │   ├── index.html              # HTML giao diện chat & voice controls
 │   ├── audio.js                # Web Audio API, WebRTC AEC loopback, bộ lọc & hàng đợi phát PCM
 │   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
@@ -226,7 +228,13 @@ python -m backend.main
 Khởi chạy Frontend tĩnh riêng (ví dụ cổng `3000`):
 
 ```powershell
-python -m http.server 3000 --directory frontend
+uv run python -m http.server 3000 --bind 127.0.0.1 --directory frontend
 ```
 
-Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice`, hoặc truyền `?ws=ws://<host>:<port>/ws/voice` / cấu hình `window.VOICEBOT_WS_URL`).
+Hoặc khởi chạy trọn bộ **Backend + Frontend** bằng Docker Compose:
+
+```powershell
+docker compose up --build
+```
+
+Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice`, hoặc proxy qua `/ws/voice` khi chạy qua Nginx; có thể ghi đè bằng `?ws=ws://<host>:<port>/ws/voice` hoặc `window.VOICEBOT_WS_URL`).

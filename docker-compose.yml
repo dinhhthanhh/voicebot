@@ -22,3 +22,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: voicebot-frontend
+    restart: unless-stopped
+    depends_on:
+      voicebot:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
