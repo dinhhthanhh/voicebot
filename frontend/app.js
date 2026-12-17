@@ -102,16 +102,8 @@
     }
 
     function resolveWsUrl() {
-        if (typeof window.VOICEBOT_WS_URL === "string" && window.VOICEBOT_WS_URL.trim()) {
-            return window.VOICEBOT_WS_URL.trim();
-        }
-        const proto = location.protocol === "https:" ? "wss://" : "ws://";
-        if (!location.host) return "ws://127.0.0.1:8000/ws/voice";
-        const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
-        if (isLocal && location.port && location.port !== "8000") {
-            return `${proto}${location.hostname}:8000/ws/voice`;
-        }
-        return `${proto}${location.host}/ws/voice`;
+        const host = location.hostname === "localhost" ? "localhost" : "127.0.0.1";
+        return `ws://${host}:8000/ws/voice`;
     }
 
     function shouldIgnoreEvent(m) {

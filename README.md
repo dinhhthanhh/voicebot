@@ -60,8 +60,8 @@ voice-bot/
 │   ├── voice.py                # State machine, session, pipeline quản lý lượt thoại (turn)
 │   └── .env.example            # File mẫu cấu hình biến môi trường
 ├── frontend/                   # Giao diện Web demo (tự chủ hoàn toàn, không phụ thuộc static từ BE)
-│   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh & proxy /ws/voice
-│   ├── nginx.conf              # Cấu hình Nginx (static + WebSocket proxy tới voicebot:8000)
+│   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh
+│   ├── nginx.conf              # Cấu hình Nginx phục vụ file tĩnh, MIME (.mjs/.wasm/.onnx) và cache
 │   ├── index.html              # HTML giao diện chat & voice controls
 │   ├── audio.js                # Trọn gói Web Audio: WebRTC AEC, AudioWorklet (Blob URL), Silero VAD v5 ONNX, pre-roll & phát PCM
 │   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
@@ -225,4 +225,4 @@ Hoặc khởi chạy trọn bộ **Backend + Frontend** bằng Docker Compose:
 docker compose up --build
 ```
 
-Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice` khi chạy local, hoặc dùng WebSocket cùng origin `/ws/voice` qua Nginx khi chạy Docker; có thể cấu hình riêng qua `window.VOICEBOT_WS_URL`).
+Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice`, hoặc `ws://localhost:8000/ws/voice` khi mở bằng `localhost`).
