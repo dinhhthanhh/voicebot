@@ -337,7 +337,6 @@ def split_tts(text: str, limit: int | None = None) -> list[str]:
 # =============================================================================
 # 4. Bộ đệm tách câu từ LLM Streaming cho TTS (TTSStreamer)
 # =============================================================================
-REMAINDER_NOTE = "Phần còn lại đã được hiển thị trên màn hình."
 _SENT_SPLIT_RE = re.compile(
     r"(?<!\b[Tt][PpXxTt]\.)"                     # Tránh cắt nhầm tại TP., TX., TT.
     r"(?<!\b[A-Z]\.)(?<!\bv\.v\.)(?<!\.\.)"      # Tránh cắt nhầm tại tên viết tắt, "v.v." và "..."
@@ -349,28 +348,16 @@ _SENT_SPLIT_RE = re.compile(
 class TTSStreamer:
     """Bộ tách câu và chuẩn hóa luồng văn bản thoại từ LLM sang TTS theo thời gian thực."""
 
-    def __init__(
-        self,
-        min_chars: int | None = None,
-        max_sentences: int | None = None,
-        max_chars: int | None = None,
-    ) -> None:
+    def __init__(self, min_chars: int | None = None) -> None:
         self.min_chars = min_chars if min_chars is not None else settings.tts_min_chars
-        self.max_sentences = max_sentences if max_sentences is not None else settings.tts_max_sentences
-        self.max_chars = max_chars if max_chars is not None else settings.tts_max_chars
         self.buf = ""
         self.hold = ""
-        self.sent_count = 0
-        self.total_chars = 0
-        self.capped = False
 
     @staticmethod
     def _format(sentences: list[str]) -> list[str]:
         return [chunk for s in sentences for chunk in split_tts(normalize_tts(s))]
 
     def _emit(self, text: str, out: list[str], end: bool = False) -> None:
-        if self.capped:
-            return
         cleaned = clean_md(text)
         if not any(c.isalnum() for c in cleaned):
             return
@@ -379,20 +366,9 @@ class TTSStreamer:
         if not end and len(cleaned) < self.min_chars:
             self.hold = cleaned
             return
-        if self.sent_count >= self.max_sentences or (
-            (self.total_chars + len(cleaned)) > self.max_chars and self.sent_count > 0
-        ):
-            self.capped, self.hold = True, ""
-            out.append(REMAINDER_NOTE)
-            return
-        self.sent_count += 1
-        self.total_chars += len(cleaned)
         out.append(cleaned)
 
     def flush(self) -> list[str]:
-        if self.capped:
-            self.buf, self.hold = "", ""
-            return []
         out: list[str] = []
         if buf := self.buf:
             self.buf = ""
@@ -405,7 +381,7 @@ class TTSStreamer:
     def feed(self, delta: str | None = None) -> list[str]:
         if delta is None:
             return self.flush()
-        if self.capped or not delta:
+        if not delta:
             return []
         self.buf += delta
         out: list[str] = []
@@ -413,9 +389,5 @@ class TTSStreamer:
         if len(parts) > 1:
             for part in parts[:-1]:
                 self._emit(part, out)
-                if self.capped:
-                    self.buf = ""
-                    break
-            else:
-                self.buf = parts[-1]
+            self.buf = parts[-1]
         return self._format(out)

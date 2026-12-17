@@ -60,8 +60,6 @@ class Settings(BaseSettings):
     tts_sample_rate: int = Field(default=48000, gt=0)
     tts_split_limit: int = Field(default=450, gt=0)
     tts_min_chars: int = Field(default=8, ge=1)
-    tts_max_sentences: int = Field(default=4, ge=1)
-    tts_max_chars: int = Field(default=350, ge=1)
 
     # --- Orchestrator & Session ---
     voice_max_history_pairs: int = Field(default=8, ge=0)

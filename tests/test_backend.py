@@ -17,7 +17,6 @@ from pydantic import ValidationError
 from backend import main, services, voice
 from backend.config import Settings, get_settings, settings
 from backend.text_processing import (
-    REMAINDER_NOTE,
     TTSStreamer,
     clean_md,
     is_filler,
@@ -132,15 +131,13 @@ def test_config_prompt_and_model_path_validators():
 
 def test_config_validation_bounds_and_split_tts_guard():
     defaults = Settings(_env_file=None)
-    assert defaults.tts_max_sentences == 4
-    assert defaults.tts_max_chars == 350
+    assert defaults.tts_split_limit == 450
+    assert defaults.tts_min_chars == 8
     assert Settings(_env_file=None, stt_sample_rate="16000").stt_sample_rate == 16000  # type: ignore[arg-type]
 
     for bad_kwargs in (
         {"tts_split_limit": 0},
         {"tts_min_chars": 0},
-        {"tts_max_sentences": 0},
-        {"tts_max_chars": 0},
         {"stt_sample_rate": 8000},
         {"stt_sample_rate": 48000},
         {"smart_turn_threshold": 1.5},
@@ -229,20 +226,20 @@ def test_split_tts():
     assert all(len(part) <= 90 for part in parts)
 
 
-def test_tts_streamer_streaming_and_capping():
-    streamer = TTSStreamer(min_chars=8, max_sentences=8, max_chars=600)
+def test_tts_streamer_streams_full_response_without_capping():
+    streamer = TTSStreamer(min_chars=8)
     chunks = streamer.feed("Dạ! ") + streamer.feed("Tôi là trợ lý VNPost tại TP. HCM. ")
     chunks += streamer.feed("Bạn cần gửi hàng gì ạ?") + streamer.flush()
     joined = " ".join(chunks)
     assert "Dạ! Tôi là trợ lý vi en pốt tại thành phố hồ chí minh." in joined
     assert "Bạn cần gửi hàng gì ạ?" in joined
 
-    capped = TTSStreamer(min_chars=4, max_sentences=2, max_chars=50)
-    out = capped.feed("Câu thứ nhất rất là dài. Câu thứ hai tiếp tục dài. Câu thứ ba bị cắt.")
-    out += capped.flush()
-    assert out[-1] == REMAINDER_NOTE
-    assert len(out) == 3
-    assert capped.feed("Thêm câu nữa.") == []
+    # Đọc đầy đủ mọi câu dài thay vì cắt bỏ; người dùng có thể Barge-in bất cứ lúc nào
+    full_streamer = TTSStreamer(min_chars=4)
+    sentences = [f"Đây là câu thông tin quan trọng thứ {i} cho khách hàng." for i in range(1, 11)]
+    out = full_streamer.feed(" ".join(sentences)) + full_streamer.flush()
+    assert len(out) == 10
+    assert "thứ mười" in out[-1]
 
 
 # =============================================================================
