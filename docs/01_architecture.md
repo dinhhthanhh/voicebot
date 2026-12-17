@@ -14,7 +14,7 @@ Xây dựng hệ thống Voicebot tiếng Việt thời gian thực độ trễ 
 
 ```mermaid
 flowchart TB
-    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js / mic-processor.js"]
+    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / vad.js / audio.js / app.js / mic-processor.js"]
     GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /ws/voice)"]
     ORCH["backend/voice.py\nVoiceSession, State Machine & Turn/Barge-in Orchestrator"]
     NLP["backend/text_processing.py\nFiller Filter, Markdown Cleaner, TTS Normalizer & TTSStreamer"]
@@ -177,9 +177,10 @@ class SmartTurnDetector:
 
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
-- `audio.js`: Đóng gói lớp Web Audio (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), giao tiếp với `AudioWorkletNode`, `flush`/`stopPlayback`/`playPcm`.
+- `vad.js` & `vendor/`: Chạy model **Silero VAD v5 ONNX** trên trình duyệt (`onnxruntime-web` WASM) trên từng khung 512 mẫu (32 ms @ 16 kHz, kèm 64 mẫu context và LSTM `state` liên tục), kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) để phát hiện Barge-in chính xác mà không cần chuyển mode.
+- `audio.js`: Đóng gói lớp Web Audio (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), vòng đệm pre-roll ~416 ms, hàng đợi suy luận tuần tự cho `vad.js`, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
 - `app.js`: Kết nối WebSocket (`resolveWsUrl()`), điều phối DOM, nhận sự kiện từ `audio.js` để kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua hai biến trạng thái `ignoredTurnId` và `waitingForListening`.
-- `mic-processor.js`: `AudioWorkletProcessor` chạy trên audio thread, resample 16 kHz PCM16LE, giám sát Speech Onset (ngưỡng nền thích ứng + dải thoại 300–3400 Hz + ZCR + tham chiếu TTS ở Input 1) và duy trì ring buffer pre-roll 400 ms.
+- `mic-processor.js`: `AudioWorkletProcessor` chạy **một chế độ liên tục duy nhất** trên audio thread, resample 16 kHz (512 mẫu / 32 ms) và đo mức RMS tín hiệu loa tham chiếu ở Input 1.
 
 ## 4. Quản lý Session và Turn
 

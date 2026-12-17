@@ -250,16 +250,10 @@
         if (m.state === "listening") {
             clearAutoListen();
             ignoredTurnId = null;
-            if (callActive) {
-                recording = true;
-                audio.setMode("streaming");
-            }
-        } else if (m.state === "thinking" || m.state === "speaking") {
-            if (callActive) audio.setMode("barge_in", { botSpeaking: m.state === "speaking", keepPreRoll: true });
+            if (callActive) recording = true;
         } else if (m.state === "error") {
             clearAutoListen();
             ignoredTurnId = null;
-            audio.setMode("idle");
         } else if (m.state === "idle") {
             if (prevState === "thinking" && !audio.isPlaying() && !awaitingPlaybackEnd) {
                 queueNextTurn();
@@ -275,16 +269,7 @@
             && isWsOpen()
             && !waitingForListening
             && (serverState === "thinking" || serverState === "speaking" || audio.isPlaying() || Boolean(autoListenTimer));
-        if (!canInterrupt) {
-            if (callActive) {
-                if (waitingForListening && !recording) audio.setMode("idle");
-                else audio.setMode(recording ? "streaming" : "barge_in", {
-                    botSpeaking: serverState === "speaking" || audio.isPlaying(),
-                    keepPreRoll: false,
-                });
-            }
-            return;
-        }
+        if (!canInterrupt) return false;
 
         const targetTurnId = currentTurnId;
         audio.cancelFlush();
@@ -305,6 +290,7 @@
                 ws.send(preRollPcm.slice(offset, Math.min(offset + PCM_FRAME_BYTES, evenLen)));
             }
         }
+        return true;
     }
 
     function clearAutoListen() {
@@ -324,7 +310,6 @@
             sendJson({ type: "playback.done", turn_id: currentTurnId });
         }
         if (autoListenTimer || !callActive || recording || waitingForListening) return;
-        audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: true });
         autoListenTimer = setTimeout(() => {
             autoListenTimer = null;
             if (callActive && !recording && !waitingForListening && (serverState === "idle" || serverState === "speaking")) {
@@ -359,7 +344,6 @@
         currentTurnId = null;
         waitingForListening = true;
         recording = false;
-        audio.setMode("idle");
         sendJson({ type: "turn.start" });
         buttonsRow?.classList.add("in-call");
         refreshState();
@@ -371,7 +355,7 @@
         try {
             await audio.ensureReady();
         } catch (e) {
-            return setErr("Không thể truy cập microphone: " + e.message);
+            return setErr("Không thể khởi tạo micro / Silero VAD: " + e.message);
         } finally {
             btnTalk.disabled = false;
         }
@@ -393,7 +377,6 @@
         refreshState();
         audio.flush(() => {
             if (!callActive || waitingForListening || currentTurnId !== turnToFinish || serverState !== "listening") return;
-            audio.setMode("barge_in", { botSpeaking: false, keepPreRoll: false });
             sendJson({ type: "turn.finish", turn_id: turnToFinish });
         });
     };

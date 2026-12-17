@@ -135,14 +135,8 @@ MVP.
 
 ### 2.5 Cơ chế Barge-in, Pre-roll và lọc sự kiện lượt cũ
 
--   **Thu âm & phát hiện Speech Onset (`frontend/mic-processor.js`):**
-    AudioWorklet `MicProcessor` tiếp tục chạy ở chế độ `barge_in` trong
-    cả `thinking`, `speaking` và khoảng chờ giữa hai lượt. Detector dùng
-    ngưỡng động theo nhiễu nền, lọc dải tiếng nói `300–3400 Hz`, kiểm
-    tra ZCR, xác nhận nhiều frame 20 ms liên tiếp (`80–140 ms`), kết
-    hợp tham chiếu loa TTS (Input 1) cùng AEC loopback để chống dội âm,
-    đồng thời duy trì ring buffer `400 ms` (`6400` mẫu @ 16 kHz) lưu
-    pre-roll.
+-   **Thu âm liên tục & nhận diện Barge-in bằng Silero VAD v5 (`frontend/mic-processor.js` + `frontend/vad.js`):**
+    AudioWorklet `MicProcessor` chỉ chạy **một chế độ liên tục duy nhất** (không chuyển mode), xuất khung `32 ms` (`512` mẫu @ 16 kHz) kèm mức năng lượng loa tham chiếu (Input 1). `audio.js` luôn giữ vòng đệm pre-roll `416 ms` (`6656` mẫu) và chạy model **Silero VAD v5 ONNX** (`frontend/vendor/silero_vad.onnx` qua `onnxruntime-web` WASM) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`).
 -   **Thứ tự ngắt lời phía Frontend (`frontend/app.js` + `frontend/audio.js`):**
     1. Đánh dấu `ignoredTurnId = currentTurnId`, `currentTurnId = null`, bật `waitingForListening = true` và `recording = true`, rồi dừng phát loa tức thì (`stopPlayback()` xóa `pendingChunkMeta = null` và gọi `audio.stopPlayback()`).
     2. Gửi `{"type": "turn.interrupt", "turn_id": "..."}` trước.

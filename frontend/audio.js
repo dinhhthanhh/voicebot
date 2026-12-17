@@ -1,11 +1,15 @@
 /**
- * Quản lý Web Audio API, WebRTC AEC loopback, AudioWorklet (mic-processor.js) và hàng đợi phát PCM.
+ * Quản lý Web Audio API, WebRTC AEC loopback, AudioWorklet 1 chế độ (mic-processor.js),
+ * vòng đệm pre-roll ~416 ms, Silero VAD Barge-in (vad.js) và hàng đợi phát PCM.
  */
 
 (() => {
     const DEFAULT_TTS_SR = 48000;
     const AEC_SETUP_TIMEOUT_MS = 1500;
     const FLUSH_FALLBACK_MS = 500;
+    const STREAM_CHUNK_SAMPLES = 1600; // 100 ms @ 16 kHz (3200 bytes PCM16LE)
+    const PRE_ROLL_SAMPLES = 6656;     // 13 * 512 = 416 ms @ 16 kHz
+    const MAX_VAD_QUEUE = 4;
 
     function createVoiceAudio({ onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
         let audioCtx = null;
@@ -21,17 +25,58 @@
         let ttsAudioEl = null;
         let aecPcs = [];
         let aecLoopbackActive = false;
+        let effectiveAec = true;
 
         let ttsSampleRate = DEFAULT_TTS_SR;
         let playHead = 0;
         const playingSources = new Set();
 
-        function postWorklet(cmd) {
-            if (processorNode?.port) processorNode.port.postMessage(cmd);
+        // Vòng đệm pre-roll luôn ghi liên tục + bộ gom khung 100 ms gửi STT
+        const preRollRing = new Int16Array(PRE_ROLL_SAMPLES);
+        let ringWrite = 0;
+        let ringCount = 0;
+        const streamBuf = new Int16Array(STREAM_CHUNK_SAMPLES + 1024);
+        let streamFill = 0;
+
+        // Hàng đợi suy luận tuần tự cho Silero VAD v5 (ONNX WASM không chạy song song trên cùng session)
+        const sileroVad = window.createSileroBargeIn({ log });
+        const vadQueue = [];
+        let vadRunning = false;
+        let vadGeneration = 0;
+
+        function floatToInt16(sample) {
+            const s = Math.max(-1, Math.min(1, sample));
+            return (s < 0 ? s * 0x8000 : s * 0x7fff) | 0;
         }
 
-        function setMode(mode, opts = {}) {
-            postWorklet({ type: "mode", mode, ...opts });
+        function encodeInt16Buffer(src, count) {
+            const pcm = new ArrayBuffer(count * 2);
+            const view = new DataView(pcm);
+            for (let i = 0; i < count; i++) view.setInt16(i * 2, src[i], true);
+            return pcm;
+        }
+
+        function extractPreRollPcm() {
+            const count = ringCount;
+            const pcm = new ArrayBuffer(count * 2);
+            const view = new DataView(pcm);
+            const start = (ringWrite - count + PRE_ROLL_SAMPLES) % PRE_ROLL_SAMPLES;
+            for (let i = 0; i < count; i++) {
+                view.setInt16(i * 2, preRollRing[(start + i) % PRE_ROLL_SAMPLES], true);
+            }
+            return pcm;
+        }
+
+        function resetAudioBuffers() {
+            ringWrite = 0;
+            ringCount = 0;
+            streamFill = 0;
+            vadQueue.length = 0;
+            vadGeneration++;
+        }
+
+        function postWorklet(cmd) {
+            if (processorNode?.port) processorNode.port.postMessage(cmd);
         }
 
         function cancelFlush() {
@@ -44,20 +89,84 @@
 
         function flush(onDone) {
             if (!processorNode?.port) {
+                if (streamFill > 0) {
+                    const pcm = encodeInt16Buffer(streamBuf, streamFill);
+                    streamFill = 0;
+                    onPcm(pcm, true);
+                }
                 onDone();
                 return;
             }
             cancelFlush();
             let done = false;
-            const finish = () => {
+            const finish = (tailSamples = null) => {
                 if (done) return;
                 done = true;
                 cancelFlush();
+                if (tailSamples?.length) appendToStream(tailSamples, false);
+                if (streamFill > 0) {
+                    const pcm = encodeInt16Buffer(streamBuf, streamFill);
+                    streamFill = 0;
+                    onPcm(pcm, true);
+                }
                 onDone();
             };
             onWorkletFlushed = finish;
             postWorklet({ type: "flush" });
-            flushTimer = setTimeout(finish, FLUSH_FALLBACK_MS);
+            flushTimer = setTimeout(() => finish(null), FLUSH_FALLBACK_MS);
+        }
+
+        function appendToStream(samples, writePreRoll = true) {
+            for (let i = 0; i < samples.length; i++) {
+                const i16 = floatToInt16(samples[i]);
+                if (writePreRoll) {
+                    preRollRing[ringWrite] = i16;
+                    ringWrite = (ringWrite + 1) % PRE_ROLL_SAMPLES;
+                    if (ringCount < PRE_ROLL_SAMPLES) ringCount++;
+                }
+                streamBuf[streamFill++] = i16;
+                if (streamFill >= STREAM_CHUNK_SAMPLES) {
+                    const pcm = encodeInt16Buffer(streamBuf, STREAM_CHUNK_SAMPLES);
+                    streamBuf.copyWithin(0, STREAM_CHUNK_SAMPLES, streamFill);
+                    streamFill -= STREAM_CHUNK_SAMPLES;
+                    onPcm(pcm, false);
+                }
+            }
+        }
+
+        async function drainVadQueue() {
+            if (vadRunning) return;
+            vadRunning = true;
+            const gen = vadGeneration;
+            try {
+                while (vadQueue.length > 0 && gen === vadGeneration) {
+                    const { samples, refRms } = vadQueue.shift();
+                    const res = await sileroVad.processFrame(samples, refRms, {
+                        aecActive: effectiveAec,
+                        isPlaying: playingSources.size > 0,
+                    });
+                    if (gen !== vadGeneration) break;
+                    if (res.triggered) {
+                        const preRollPcm = extractPreRollPcm();
+                        if (onBargeIn(preRollPcm, res.metrics)) {
+                            // Xóa phần đệm lẻ đã nằm trong preRollPcm để stream nối tiếp không bị trùng mẫu
+                            streamFill = 0;
+                            sileroVad.resetPlaybackRef();
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn("Lỗi suy luận Silero VAD:", err);
+            } finally {
+                vadRunning = false;
+                if (vadQueue.length > 0 && gen === vadGeneration) drainVadQueue();
+            }
+        }
+
+        function enqueueVadFrame(samples, refRms) {
+            if (vadQueue.length >= MAX_VAD_QUEUE) vadQueue.shift();
+            vadQueue.push({ samples, refRms });
+            if (!vadRunning) drainVadQueue();
         }
 
         async function setupAecLoopback() {
@@ -113,7 +222,6 @@
                     };
                     pc1.oniceconnectionstatechange = check;
                 });
-                // Tránh unhandledrejection nếu `ontrack` reject `ready` trước khi chạy tới `await ready`
                 ready.catch(() => { });
 
                 dest.stream.getTracks().forEach((track) => pc1.addTrack(track, dest.stream));
@@ -145,6 +253,8 @@
 
         function releaseMic() {
             cancelFlush();
+            resetAudioBuffers();
+            sileroVad.resetState();
             if (processorNode) {
                 postWorklet({ type: "stop" });
                 if (ttsGain) {
@@ -168,7 +278,7 @@
         async function ensureReady() {
             if (!audioCtx) audioCtx = new AudioContext();
             if (audioCtx.state === "suspended") await audioCtx.resume();
-            await setupAecLoopback();
+            await Promise.all([setupAecLoopback(), sileroVad.ensureLoaded()]);
             if (micStream && processorNode) return;
             if (micStream) releaseMic();
 
@@ -182,9 +292,9 @@
                     },
                 });
                 const trackSettings = micStream.getAudioTracks()[0]?.getSettings?.() || {};
-                const effectiveAec = aecLoopbackActive && trackSettings.echoCancellation !== false;
+                effectiveAec = aecLoopbackActive && trackSettings.echoCancellation !== false;
                 log(
-                    `Mic settings: AEC=${trackSettings.echoCancellation}, NS=${trackSettings.noiseSuppression}, AGC=${trackSettings.autoGainControl}, loopback=${aecLoopbackActive}`,
+                    `Mic settings: AEC=${trackSettings.echoCancellation}, NS=${trackSettings.noiseSuppression}, AGC=${trackSettings.autoGainControl}, loopback=${aecLoopbackActive}, VAD=Silero-v5`,
                     "info",
                 );
 
@@ -200,10 +310,13 @@
                 lp1.connect(lp2);
 
                 if (!workletRegistered) {
-                    const workletUrl = new URL("mic-processor.js?v=3", window.location.href).href;
+                    const workletUrl = new URL("mic-processor.js?v=4", window.location.href).href;
                     await audioCtx.audioWorklet.addModule(workletUrl);
                     workletRegistered = true;
                 }
+
+                resetAudioBuffers();
+                sileroVad.resetState();
 
                 processorNode = new AudioWorkletNode(audioCtx, "mic-processor", {
                     numberOfInputs: 2,
@@ -211,17 +324,15 @@
                     channelCount: 1,
                     processorOptions: { sampleRate: audioCtx.sampleRate },
                 });
-                postWorklet({ type: "config", aecActive: effectiveAec });
 
                 processorNode.port.onmessage = (e) => {
                     const msg = e.data || {};
-                    if (msg.type === "barge_in") {
-                        onBargeIn(msg.pcm, msg.metrics);
-                        return;
+                    if (msg.type === "frame" && msg.samples?.length) {
+                        appendToStream(msg.samples, true);
+                        enqueueVadFrame(msg.samples, msg.refRms || 0);
+                    } else if (msg.type === "flush_done" && typeof onWorkletFlushed === "function") {
+                        onWorkletFlushed(msg.samples);
                     }
-                    const expectingFlush = Boolean(msg.flushed && typeof onWorkletFlushed === "function");
-                    if (msg.pcm) onPcm(msg.pcm, expectingFlush);
-                    if (expectingFlush) onWorkletFlushed();
                 };
 
                 // Input 0: Micro đã lọc; Input 1: Tín hiệu tham chiếu TTS chống dội âm
@@ -282,7 +393,7 @@
             }
             playingSources.clear();
             playHead = 0;
-            postWorklet({ type: "playback_stopped" });
+            sileroVad.resetPlaybackRef();
             onPlaybackChange();
         }
 
@@ -309,7 +420,6 @@
         return {
             ensureReady,
             releaseMic,
-            setMode,
             flush,
             cancelFlush,
             setSampleRate: (sr) => { if (sr) ttsSampleRate = sr; },

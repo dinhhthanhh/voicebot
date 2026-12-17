@@ -37,9 +37,9 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 
 - **Web Audio API & AudioWorklet (`frontend/audio.js` + `frontend/mic-processor.js`):** Thu âm micro qua chuỗi lọc (AEC trình duyệt + highpass 85 Hz + Butterworth lowpass bậc 4 tại 7.2 kHz), resample sang 16 kHz PCM16LE gửi backend STT; phát stream PCM 16-bit 48 kHz từ Zero-TTS với hàng đợi mượt mà.
 - **Chống dội âm đa tầng (AEC Loopback + TTS Reference):** Thiết lập loopback `RTCPeerConnection` để hỗ trợ Acoustic Echo Cancellation trình duyệt, đồng thời đưa tín hiệu tham chiếu TTS vào Input 1 của `MicProcessor` kết hợp cửa sổ bảo vệ AEC để chống kích hoạt nhầm do echo.
-- **Phát hiện Speech Onset & Pre-roll Ring Buffer (400 ms):**
-  - Microphone tiếp tục hoạt động ở chế độ giám sát `barge_in` trong cả trạng thái `thinking`, `speaking` và khoảng chờ giữa các lượt.
-  - Bộ phát hiện Speech Onset tại AudioWorklet sử dụng ngưỡng động theo nhiễu nền, tỉ lệ năng lượng dải thoại (300–3400 Hz), ZCR và xác nhận nhiều frame liên tiếp (80–140 ms), kết hợp ring buffer 400 ms (`6400` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
+- **Phát hiện giọng người bằng Silero VAD v5 ONNX & Pre-roll Ring Buffer (~416 ms):**
+  - Micro chỉ chạy **một chế độ liên tục duy nhất** (`mic-processor.js` không chuyển mode), luôn xuất khung `512` mẫu (`32 ms` @ 16 kHz) và đo tín hiệu loa tham chiếu ở Input 1.
+  - Module `frontend/vad.js` chạy model **Silero VAD v5 ONNX** ngay trên trình duyệt (`onnxruntime-web` WASM trong `frontend/vendor/`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`), cùng vòng đệm pre-roll `416 ms` (`6656` mẫu @ 16 kHz) trong `audio.js` để không mất âm đầu khi ngắt lời.
 - **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
   - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms cùng luồng audio mới lên backend.
   - Backend hủy các `active_tasks` của lượt cũ (giữ nguyên WebSocket session và `history` đã lưu), tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất và mở kết nối Qwen3-ASR mới theo nhu cầu trong `_run_stt_turn` để giữ trọn âm đầu FIFO trong lúc STT bắt tay.
@@ -63,9 +63,11 @@ voice-bot/
 │   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh & proxy /ws/voice
 │   ├── nginx.conf              # Cấu hình Nginx (static + WebSocket proxy tới voicebot:8000)
 │   ├── index.html              # HTML giao diện chat & voice controls
-│   ├── audio.js                # Web Audio API, WebRTC AEC loopback, bộ lọc & hàng đợi phát PCM
+│   ├── vad.js                  # Silero VAD v5 ONNX (WASM) + cổng chống vọng loa cho Barge-in
+│   ├── audio.js                # Web Audio API, WebRTC AEC loopback, pre-roll & hàng đợi phát PCM
 │   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
-│   ├── mic-processor.js        # AudioWorklet 16 kHz, phát hiện Speech Onset & Pre-roll ring buffer (400 ms)
+│   ├── mic-processor.js        # AudioWorklet 1 chế độ liên tục: resample 16 kHz (512 mẫu/32 ms) + đo ref TTS
+│   ├── vendor/                 # onnxruntime-web (WASM) & model silero_vad.onnx (v5) chạy offline
 │   └── style.css               # Giao diện trực quan hiện đại
 ├── models/                     # Thư mục chứa mô hình ONNX
 │   └── smart-turn-v3.2-cpu.onnx# Smart Turn v3.2 (tải từ Hugging Face pipecat-ai/smart-turn-v3)

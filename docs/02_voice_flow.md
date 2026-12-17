@@ -34,7 +34,7 @@ sequenceDiagram
     VC->>STT: _run_stt_turn(turn) -> STTClient.connect() + start JSON (PCM mới xếp vào turn.audio_queue)
     STT-->>VC: ready -> turn.stt_ready=True, bật _forward_stt() & xả tuần tự turn.audio_queue
 
-    loop Mỗi 100 ms khi đang nói (chế độ streaming)
+    loop Mỗi 100 ms khi đang nói (recording = true)
         U->>FE: Giọng nói liên tục
         FE->>GW: Binary PCM16LE (16 kHz, 3200 bytes)
         GW->>VC: handle_audio_frame()
@@ -49,7 +49,7 @@ sequenceDiagram
     TURN-->>VC: prob >= 0.70
     VC->>VC: finish_turn() -> state="thinking", đẩy sentinel None vào turn.audio_queue
     VC-->>FE: voice.state (state="thinking")
-    FE->>FE: Chuyển MicProcessor sang chế độ barge_in (giữ micro chạy)
+    FE->>FE: Đặt recording=false (micro + Silero VAD vẫn chạy liên tục 1 mode duy nhất)
 
     VC->>STT: _run_stt_turn() gặp None -> _finish_stt() (stt.finish()) -> đóng STT -> _respond()
     STT-->>VC: final transcript
@@ -76,19 +76,19 @@ sequenceDiagram
     FE->>FE: Đợi playingSources rỗng
     FE->>GW: queueNextTurn(true) -> {"type": "playback.done", "turn_id": "..."}
     GW->>VC: set_state(IDLE)
-    FE->>FE: queueNextTurn() (chờ 600 ms ở chế độ barge_in yên lặng rồi turn.start)
+    FE->>FE: queueNextTurn() (chờ 600 ms rồi tự turn.start, Silero VAD vẫn canh liên tục)
 ```
 
 ---
 
 ## 3. Luồng Barge-in (Ngắt lời tự nhiên khi bot đang xử lý hoặc phát tiếng)
 
-Micro luôn duy trì hoạt động trong `thinking`, `speaking` và khoảng chờ 600 ms giữa hai lượt. `MicProcessor` ghi liên tục vào ring buffer **400 ms** (`6400` mẫu @ 16 kHz) và phân tích từng khung **20 ms** (`320` mẫu).
+Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc gọi (không chuyển mode). `MicProcessor` xuất đều khung **32 ms** (`512` mẫu @ 16 kHz) kèm mức năng lượng loa tham chiếu, `audio.js` duy trì vòng đệm pre-roll **416 ms** (`6656` mẫu) và đẩy từng khung qua **Silero VAD v5 ONNX** (`vad.js`).
 
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant WP as MicProcessor (AudioWorklet)
+    participant WP as MicProcessor + Silero VAD
     participant FE as app.js + audio.js
     participant GW as main.py (WS Loop)
     participant VC as voice.py (VoiceSession)
@@ -96,12 +96,12 @@ sequenceDiagram
 
     Note over WP,VC: Bot đang ở thinking, speaking hoặc chờ 600 ms giữa 2 lượt (turn_1)
     U->>WP: Bắt đầu nói đè lên giọng bot
-    WP->>WP: Kiểm tra Speech Onset (ngưỡng động + dải 300-3400 Hz + ZCR + tham chiếu TTS)
-    WP->>FE: postMessage("barge_in", preRollPcm 400 ms) & tự chuyển sang "streaming"
+    WP->>WP: Silero VAD v5 ONNX (khung 32 ms + 64 mẫu context) & cổng chống vọng (ttsRefEnv)
+    WP->>FE: Xác nhận 3-4 khung liên tiếp (96-128 ms) -> trích preRollPcm 416 ms từ ring buffer
 
     FE->>FE: 1. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
     FE->>FE: 2. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source) & cập nhật UI
-    FE->>GW: 3. Gửi turn.interrupt (turn_1) + nối đuôi ngay 4 khung preRollPcm (3200 B)
+    FE->>GW: 3. Gửi turn.interrupt (turn_1) + nối đuôi ngay preRollPcm (chia khung 3200 B)
 
     GW->>VC: Đọc tuần tự gói 1 -> interrupt_turn("turn_1") -> _open_listening_turn(emit_stop_playback=True)
     VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS, giữ WS & history)
@@ -111,7 +111,7 @@ sequenceDiagram
 
     loop Trong lúc STT đang bắt tay (đọc tiếp các gói PCM trên WS)
         FE->>GW: Tiếp tục stream Binary PCM mới (onPcm khi recording && waitingForListening/listening)
-        GW->>VC: handle_audio_frame(pcm) (4 khung pre-roll 400 ms + PCM mới)
+        GW->>VC: handle_audio_frame(pcm) (khung pre-roll 416 ms + PCM mới)
         VC->>VC: turn_2.buffer_audio(pcm) (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
     end
 
@@ -124,8 +124,8 @@ sequenceDiagram
 ### Cơ chế chống kích hoạt nhầm (False Barge-in & Echo)
 
 1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
-2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **240 ms** (`REF_HOLD_FRAMES = 12`) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 8`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
-3. **Ngưỡng động & xác nhận đa frame:** Cập nhật nền nhiễu thích ứng hai chiều khi yên lặng (chỉ chạy trong chế độ `barge_in` khi loa tắt và không có giọng nói, nên không bị giọng người dùng trong pha `streaming` kéo lệch), yêu cầu năng lượng tập trung trong dải thoại `300–3400 Hz`, ZCR hợp lệ, và xác nhận liên tiếp **80 ms** (yên lặng hoặc đang phát có AEC) / **140 ms** (không AEC), có dung sai 1–2 frame cho khoảng đóng phụ âm ngắn (20–40 ms) trong tiếng Việt nhiều âm tiết.
+2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **256 ms** (`REF_HOLD_FRAMES = 8` khung 32 ms) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 5`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
+3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Chạy trực tiếp trên trình duyệt (`frontend/vad.js` + `frontend/vendor/silero_vad.onnx`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
 
 ---
 
