@@ -319,6 +319,8 @@ def normalize_tts(text: str) -> str:
 def split_tts(text: str, limit: int | None = None) -> list[str]:
     """Cắt câu dài thành các đoạn vừa ngưỡng Zero-TTS (ưu tiên cắt tại dấu phẩy ở nửa sau)."""
     max_len = limit if limit is not None else settings.tts_split_limit
+    if max_len <= 0:
+        raise ValueError("limit phải lớn hơn 0.")
     parts: list[str] = []
     while len(text) > max_len:
         cut = text.rfind(",", 0, max_len)

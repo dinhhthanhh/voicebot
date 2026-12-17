@@ -22,7 +22,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
   - Xóa các ký hiệu định dạng văn bản inline (`*`, `_`, `` ` ``, `~`, `#`) và các dấu đầu dòng (bullet points: `-`, `*`, `+`, `•`, `1.`, `1)`) để câu thoại được phát âm tự nhiên.
 - **Bộ lọc luồng LLM (`TTSStreamer` trong `text_processing.py`):**
   - **Tách câu thời gian thực:** Nhận diện ranh giới câu tự nhiên theo dấu ngắt câu (`.`, `!`, `?`, `…`, xuống dòng), bỏ qua các từ viết tắt phổ biến (`TP.`, tên viết tắt `A.`, `v.v.`, số thứ tự `1.`).
-  - **Capping an toàn:** Giới hạn tối đa số câu (mặc định 8 câu) hoặc độ dài tích lũy (mặc định 600 ký tự thoại, áp dụng từ câu thứ 2 trở đi để không cắt trắng câu mở đầu); tự động gắn thêm câu thông báo thoại *"Phần còn lại đã được hiển thị trên màn hình."* khi đạt ngưỡng.
+  - **Capping an toàn:** Giới hạn tối đa số câu (mặc định 4 câu) hoặc độ dài tích lũy (mặc định 350 ký tự thoại, áp dụng từ câu thứ 2 trở đi để không cắt trắng câu mở đầu); tự động gắn thêm câu thông báo thoại *"Phần còn lại đã được hiển thị trên màn hình."* khi đạt ngưỡng.
 - **Hậu xử lý văn bản đọc TTS (`normalize_tts` trong `text_processing.py`):**
   - Chuẩn hóa số điện thoại (hotline, quốc tế +84, số nội hạt), ngày tháng & khoảng ngày (phân biệt với khoảng thời gian/giá trị như `2-3 ngày`, `15.000đ - 20.000đ`), dịch vụ `24/7` (*"hai tư trên bảy"*), phân số/ngõ ngách `10/2`.
   - Đọc chuẩn tiền tệ (`đồng`, `tỷ`, `nghìn`), phân tách hàng nghìn, số thập phân (*"không phẩy..."*), đơn vị đo (`km`, `kg`, `cm`, `m²`, `l`...), thuật ngữ ngắn (`5G`, `4K`) và đánh vần mã vận đơn (`VN123456789VN`).
@@ -100,7 +100,7 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `STT_WS_URL`                           | `wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream`              | WebSocket streaming endpoint của Qwen3-ASR                                                               |
 | `STT_MODEL`                            | `qwen3-asr-1p7b-ft`                                        | Tên mô hình nhận diện giọng nói                                                                    |
 | `STT_LANGUAGE`                         | `Vietnamese`                                               | Ngôn ngữ nhận diện giọng nói                                                                        |
-| `STT_SAMPLE_RATE`                      | `16000`                                                    | Tần số lấy mẫu âm thanh đầu vào cho STT (Hz)                                                      |
+| `STT_SAMPLE_RATE`                      | `16000`                                                    | Tần số lấy mẫu đầu vào cho STT (cố định `16000 Hz`, đồng bộ FE & Smart Turn)                     |
 | `STT_VAD`                              | `silero`                                                   | Cơ chế VAD phía STT server                                                                             |
 | `STT_MAX_RETRIES`                      | `2`                                                        | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm                                         |
 | `STT_CONNECT_TIMEOUT`                  | `10.0`                                                     | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry                  |
@@ -112,8 +112,8 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `TTS_SAMPLE_RATE`                      | `48000`                                                    | Tần số âm thanh trả về từ TTS (Hz)                                                                  |
 | `TTS_SPLIT_LIMIT`                      | `450`                                                      | Giới hạn ký tự tối đa mỗi đoạn gửi sang TTS                                                     |
 | `TTS_MIN_CHARS`                        | `8`                                                        | Ngưỡng ký tự tối thiểu trước khi xuất câu TTS                                                   |
-| `TTS_MAX_SENTENCES`                    | `8`                                                        | Số câu thoại tối đa trước khi thực hiện capping                                                  |
-| `TTS_MAX_CHARS`                        | `600`                                                      | Số ký tự thoại tối đa trước khi thực hiện capping                                               |
+| `TTS_MAX_SENTENCES`                    | `4`                                                        | Số câu thoại tối đa trước khi thực hiện capping                                                  |
+| `TTS_MAX_CHARS`                        | `350`                                                      | Số ký tự thoại tối đa trước khi thực hiện capping                                                |
 | `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
 | `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
 | `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |

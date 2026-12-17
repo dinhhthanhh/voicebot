@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import websockets
+from pydantic import ValidationError
 
 from backend import main, services, voice
 from backend.config import Settings, get_settings, settings
@@ -127,6 +128,30 @@ def test_config_prompt_and_model_path_validators():
     assert custom.llm_system_prompt == "Prompt tùy chỉnh"
     assert custom.smart_turn_model_path.is_absolute()
     assert len(settings.llm_system_prompt) > 20
+
+
+def test_config_validation_bounds_and_split_tts_guard():
+    defaults = Settings(_env_file=None)
+    assert defaults.tts_max_sentences == 4
+    assert defaults.tts_max_chars == 350
+    assert Settings(_env_file=None, stt_sample_rate="16000").stt_sample_rate == 16000  # type: ignore[arg-type]
+
+    for bad_kwargs in (
+        {"tts_split_limit": 0},
+        {"tts_min_chars": 0},
+        {"tts_max_sentences": 0},
+        {"tts_max_chars": 0},
+        {"stt_sample_rate": 8000},
+        {"smart_turn_threshold": 1.5},
+        {"smart_turn_threshold": -0.1},
+        {"smart_turn_max_workers": 0},
+        {"turn_no_speech_timeout_seconds": 0},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **bad_kwargs)
+
+    with pytest.raises(ValueError, match="limit"):
+        split_tts("Xin chào", limit=0)
 
 
 # =============================================================================

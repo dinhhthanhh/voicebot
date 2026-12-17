@@ -175,7 +175,7 @@ class SmartTurnDetector:
 - `is_filler()`: lọc từ đệm (*"ừm"*, *"ờm"*, *"à"*, *"hử"*...; không chặn câu xác nhận ngắn như *"ừ"*, *"ờ"*, *"hả"*).
 - `clean_md()`: làm sạch Markdown, link, URL, bảng biểu, gạch đầu dòng.
 - `normalize_tts()` & `split_tts()`: chuẩn hóa phát âm tiếng Việt (tên dịch vụ VNPost, ngày giờ, SĐT/tổng đài, tiền tệ, đơn vị đo, mã vận đơn) và cắt đoạn ≤ `tts_split_limit` (450 ký tự).
-- `TTSStreamer`: tách câu thời gian thực từ luồng token LLM, giới hạn tối đa 8 câu / 600 ký tự thoại.
+- `TTSStreamer`: tách câu thời gian thực từ luồng token LLM, giới hạn mặc định 4 câu / 350 ký tự thoại.
 
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.

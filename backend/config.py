@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     # --- Server Gateway ---
     app_host: str = "127.0.0.1"
-    app_port: int = 8000
+    app_port: int = Field(default=8000, ge=1, le=65535)
     app_log_level: str = "INFO"
     app_reload: bool = False
 
@@ -39,42 +39,42 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_temperature: float = 0.0
     llm_reasoning_effort: str = "low"
-    llm_timeout_seconds: float = 90.0
+    llm_timeout_seconds: float = Field(default=90.0, gt=0)
     llm_system_prompt: str = Field(default="", validate_default=True)  # rỗng -> đọc prompt.txt
 
     # --- STT ---
     stt_ws_url: str = "wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream"
     stt_model: str = "qwen3-asr-1p7b-ft"
     stt_language: str = "Vietnamese"
-    stt_sample_rate: int = 16000
+    stt_sample_rate: int = Field(default=16000, ge=16000, le=16000)  # Cố định 16 kHz đồng bộ FE + Smart Turn + ASR
     stt_vad: str = "silero"
-    stt_max_retries: int = 2
-    stt_connect_timeout: float = 10.0
-    stt_finish_timeout: float = 5.0
+    stt_max_retries: int = Field(default=2, ge=0)
+    stt_connect_timeout: float = Field(default=10.0, gt=0)
+    stt_finish_timeout: float = Field(default=5.0, gt=0)
 
     # --- TTS ---
     tts_base_url: str = "https://ai.vnpost.vn/zero-tts"
     tts_stream_path: str = "/tts/stream"
     tts_voice: str = "maichi"
-    tts_timeout_seconds: float = 90.0
-    tts_sample_rate: int = 48000
-    tts_split_limit: int = 450
-    tts_min_chars: int = 8
-    tts_max_sentences: int = 8
-    tts_max_chars: int = 600
+    tts_timeout_seconds: float = Field(default=90.0, gt=0)
+    tts_sample_rate: int = Field(default=48000, gt=0)
+    tts_split_limit: int = Field(default=450, gt=0)
+    tts_min_chars: int = Field(default=8, ge=1)
+    tts_max_sentences: int = Field(default=4, ge=1)
+    tts_max_chars: int = Field(default=350, ge=1)
 
     # --- Orchestrator & Session ---
-    voice_max_history_pairs: int = 8
-    turn_max_audio_bytes: int = 256_000
-    turn_no_speech_timeout_seconds: float = 12.0
+    voice_max_history_pairs: int = Field(default=8, ge=0)
+    turn_max_audio_bytes: int = Field(default=256_000, ge=3200)
+    turn_no_speech_timeout_seconds: float = Field(default=12.0, gt=0)
 
     # --- Smart Turn ---
     smart_turn_model_path: Path = _ROOT_DIR / "models" / "smart-turn-v3.2-cpu.onnx"
-    smart_turn_threshold: float = 0.70
-    smart_turn_inference_timeout_seconds: float = 3.0
-    smart_turn_fallback_seconds: float = 5.0
-    no_smart_turn_silence_seconds: float = 1.5
-    smart_turn_max_workers: int = 2
+    smart_turn_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    smart_turn_inference_timeout_seconds: float = Field(default=3.0, gt=0)
+    smart_turn_fallback_seconds: float = Field(default=5.0, gt=0)
+    no_smart_turn_silence_seconds: float = Field(default=1.5, gt=0)
+    smart_turn_max_workers: int = Field(default=2, ge=1)
 
     @field_validator("smart_turn_model_path")
     @classmethod
