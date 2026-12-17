@@ -117,6 +117,8 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
 | `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
 | `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
+| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) chờ token đầu tiên trước khi phát câu đệm chờ (`0` để tắt)                    |
+| `THINKING_ACK_TEXT`                    | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."`    | Nội dung câu đệm chờ phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`)          |
 | `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
 | `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
 | `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                                      | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận                                     |

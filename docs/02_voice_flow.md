@@ -144,7 +144,7 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 ## 5. Dual-channel Streaming & Chuẩn hóa TTS
 
 - **Kênh hiển thị:** Token từ `llm_stream()` được đẩy nguyên văn qua `assistant.text.delta` và chốt bằng `assistant.text.done`.
-- **Kênh âm thanh:** `TTSStreamer` lọc Markdown/URL (`clean_md`), tách câu theo dấu kết câu, gộp câu ngắn (`< 8` ký tự), giới hạn mặc định **4 câu / 350 ký tự** (vượt ngưỡng tự đọc thêm *"Phần còn lại đã được hiển thị trên màn hình."*), chuẩn hóa phát âm tiếng Việt (`normalize_tts`) và cắt đoạn ≤ 450 ký tự (`split_tts`) trước khi đưa qua `asyncio.Queue(maxsize=8)` tới `tts_stream()`.
+- **Kênh âm thanh:** `TTSStreamer` lọc Markdown/URL (`clean_md`), tách câu theo dấu kết câu, gộp câu ngắn (`< 8` ký tự), giới hạn mặc định **4 câu / 350 ký tự** (vượt ngưỡng tự đọc thêm *"Phần còn lại đã được hiển thị trên màn hình."*), chuẩn hóa phát âm tiếng Việt (`normalize_tts`) và cắt đoạn ≤ 450 ký tự (`split_tts`) trước khi đưa qua `asyncio.Queue(maxsize=8)` tới `tts_stream()`. Nếu LLM/Mipo mất lâu hơn `THINKING_ACK_DELAY_SECONDS` (mặc định `2.5 s`) chưa có token đầu tiên, `_maybe_enqueue_thinking_ack()` tự phát câu đệm ngắn `THINKING_ACK_TEXT` qua cùng `queue` (không hiện text, không lưu `history`, vẫn cho phép Barge-in ngắt ngay).
 - **Lọc rỗng / từ đệm:** Nếu `final_text` rỗng hoặc `is_filler(final_text)` đúng, hệ thống bỏ qua LLM và gọi `_speak_prompt()` phát câu nhắc ngắn qua Zero-TTS mà không ghi vào `history`.
 
 ---

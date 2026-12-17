@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     voice_max_history_pairs: int = Field(default=8, ge=0)
     turn_max_audio_bytes: int = Field(default=256_000, ge=3200)
     turn_no_speech_timeout_seconds: float = Field(default=12.0, gt=0)
+    thinking_ack_delay_seconds: float = Field(default=2.5, ge=0.0)
+    thinking_ack_text: str = "Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."
 
     # --- Smart Turn ---
     smart_turn_model_path: Path = _ROOT_DIR / "models" / "smart-turn-v3.2-cpu.onnx"
