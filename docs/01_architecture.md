@@ -179,7 +179,7 @@ class SmartTurnDetector:
 
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
-- `vendor/`: Đóng gói sẵn `onnxruntime-web` (WASM) và model `silero_vad.onnx` (v5) để trình duyệt tự nạp cục bộ mà không phụ thuộc backend.
+- `vendor/`: Chứa `onnxruntime-web` (WASM) và model `silero_vad.onnx` (v5, tải riêng vào `frontend/vendor/` theo hướng dẫn ở `README.md`) để trình duyệt tự nạp cục bộ mà không phụ thuộc backend.
 - `audio.js`: Đóng gói trọn gói lớp xử lý âm thanh (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), `AudioWorkletProcessor` (`MicProcessor` inline qua `Blob URL`, chạy 1 chế độ liên tục 512 mẫu / 32 ms @ 16 kHz + đo ref TTS ở Input 1), **Silero VAD v5 ONNX** (tự nạp `vendor/silero_vad.onnx`, kết hợp cổng chống vọng loa `ttsRefEnv * echoFactor`), vòng đệm pre-roll ~416 ms, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
 - `app.js`: Chỉ lo UI & WebSocket — kết nối `/ws/voice` (`resolveWsUrl()`), điều phối DOM, kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua `ignoredTurnId` và `waitingForListening`.
 

@@ -48,7 +48,7 @@ flowchart TD
 
 ### Chạy cục bộ (Local)
 
-Theo [README.md:196–228](../README.md#L196-L228), bạn mở **2 cửa sổ terminal** tại thư mục gốc dự án — một chạy server Python (cổng `8000`), một phục vụ file HTML/JS tĩnh của giao diện (cổng `3000`):
+Theo [README.md:224–256](../README.md#L224-L256), bạn mở **2 cửa sổ terminal** tại thư mục gốc dự án — một chạy server Python (cổng `8000`), một phục vụ file HTML/JS tĩnh của giao diện (cổng `3000`):
 
 ```powershell
 # Terminal 1: Backend API + WebSocket Gateway

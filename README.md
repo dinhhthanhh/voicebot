@@ -39,7 +39,7 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 - **Chống dội âm đa tầng (AEC Loopback + TTS Reference):** Thiết lập loopback `RTCPeerConnection` để hỗ trợ Acoustic Echo Cancellation trình duyệt, đồng thời đưa tín hiệu tham chiếu TTS vào Input 1 của `MicProcessor` kết hợp cửa sổ bảo vệ AEC để chống kích hoạt nhầm do echo.
 - **Phát hiện giọng người bằng Silero VAD v5 ONNX & Pre-roll Ring Buffer (~416 ms):**
   - Micro chỉ chạy **một chế độ liên tục duy nhất** (`MicProcessor` inline qua `Blob URL` trong `frontend/audio.js`, không chuyển mode), luôn xuất khung `512` mẫu (`32 ms` @ 16 kHz) và đo tín hiệu loa tham chiếu ở Input 1.
-  - `frontend/audio.js` chạy trực tiếp model **Silero VAD v5 ONNX** trên trình duyệt (`onnxruntime-web` WASM & `silero_vad.onnx` đóng gói sẵn trong `frontend/vendor/`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`), cùng vòng đệm pre-roll `416 ms` (`6656` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
+  - `frontend/audio.js` chạy trực tiếp model **Silero VAD v5 ONNX** trên trình duyệt (`onnxruntime-web` WASM & `silero_vad.onnx` đặt trong `frontend/vendor/`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`), cùng vòng đệm pre-roll `416 ms` (`6656` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
 - **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
   - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll `416 ms` cùng luồng audio mới lên backend.
   - Backend hủy các `active_tasks` của lượt cũ (giữ nguyên WebSocket session và `history` đã lưu), tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất và mở kết nối Qwen3-ASR mới theo nhu cầu trong `_run_stt_turn` để giữ trọn âm đầu FIFO trong lúc STT bắt tay.
@@ -65,7 +65,7 @@ voice-bot/
 │   ├── index.html              # HTML giao diện chat & voice controls
 │   ├── audio.js                # Trọn gói Web Audio: WebRTC AEC, AudioWorklet (Blob URL), Silero VAD v5 ONNX, pre-roll & phát PCM
 │   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
-│   ├── vendor/                 # onnxruntime-web (WASM) & model silero_vad.onnx (v5) chạy offline
+│   ├── vendor/                 # onnxruntime-web (WASM) & nơi đặt model silero_vad.onnx (v5, tải riêng)
 │   └── style.css               # Giao diện trực quan hiện đại
 ├── models/                     # Thư mục chứa mô hình ONNX phía Backend
 │   └── smart-turn-v3.2-cpu.onnx# Smart Turn v3.2 (tải từ Hugging Face pipecat-ai/smart-turn-v3)
@@ -86,45 +86,45 @@ voice-bot/
 
 Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án) dựa trên `backend/.env.example`:
 
-| Biến môi trường                      | Mặc định                                                  | Mô tả                                                                                                   |
-| :--------------------------------------- | :----------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `APP_HOST`                             | `127.0.0.1`                                                | Host chạy FastAPI server                                                                                 |
-| `APP_PORT`                             | `8000`                                                     | Port chạy FastAPI server                                                                                 |
-| `APP_LOG_LEVEL`                        | `INFO`                                                     | Mức log hệ thống (`DEBUG`, `INFO`, `WARNING`, `ERROR`)                                         |
-| `APP_RELOAD`                           | `false`                                                    | Tự động reload uvicorn khi phát triển (`true`/`false`)                                           |
-| `LLM_CHAT_COMPLETIONS_URL`             | `https://ai.vnpost.vn/vllm-qwen38-27b/v1/chat/completions` | OpenAI-compatible chat completions endpoint của LLM                                                      |
-| `LLM_MODEL`                            | `""`                                                       | Tên model LLM (để trống nếu vLLM tự định tuyến)                                                  |
-| `LLM_TEMPERATURE`                      | `0`                                                        | Độ sáng tạo của câu trả lời LLM                                                                   |
-| `LLM_REASONING_EFFORT`                 | `low`                                                      | Mức reasoning effort gửi kèm payload LLM                                                               |
-| `LLM_TIMEOUT_SECONDS`                  | `90`                                                       | Timeout tối đa cho lượt stream LLM                                                                    |
-| `STT_WS_URL`                           | `wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream`              | WebSocket streaming endpoint của Qwen3-ASR                                                               |
-| `STT_MODEL`                            | `qwen3-asr-1p7b-ft`                                        | Tên mô hình nhận diện giọng nói                                                                    |
-| `STT_LANGUAGE`                         | `Vietnamese`                                               | Ngôn ngữ nhận diện giọng nói                                                                        |
-| `STT_SAMPLE_RATE`                      | `16000`                                                    | Tần số lấy mẫu đầu vào cho STT (cố định `16000 Hz`, đồng bộ FE & Smart Turn)                     |
-| `STT_VAD`                              | `silero`                                                   | Cơ chế VAD phía STT server                                                                             |
-| `STT_MAX_RETRIES`                      | `2`                                                        | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm                                         |
-| `STT_CONNECT_TIMEOUT`                  | `10.0`                                                     | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry                  |
-| `STT_FINISH_TIMEOUT`                   | `5.0`                                                      | Timeout (giây) chờ gói `final` sau khi gửi `finish`                                               |
-| `TTS_BASE_URL`                         | `https://ai.vnpost.vn/zero-tts`                            | Base URL dịch vụ Zero-TTS                                                                               |
-| `TTS_STREAM_PATH`                      | `/tts/stream`                                              | Đường dẫn API stream TTS                                                                              |
-| `TTS_VOICE`                            | `maichi`                                                   | Giọng đọc mặc định của Zero-TTS                                                                    |
-| `TTS_TIMEOUT_SECONDS`                  | `90`                                                       | Timeout tối đa (giây) cho request TTS stream                                                           |
-| `TTS_SAMPLE_RATE`                      | `48000`                                                    | Tần số âm thanh trả về từ TTS (Hz)                                                                  |
-| `TTS_SPLIT_LIMIT`                      | `450`                                                      | Giới hạn ký tự tối đa mỗi đoạn gửi sang TTS                                                     |
-| `TTS_MIN_CHARS`                        | `8`                                                        | Ngưỡng ký tự tối thiểu trước khi xuất câu TTS                                                   |
-| `VOICE_MAX_HISTORY_PAIRS`              | `8`                                                        | Số cặp hội thoại user/assistant tối đa lưu trong RAM                                               |
-| `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
-| `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
-| `THINKING_ACK_DELAY_SECONDS`           | `2.5`                                                      | Độ trễ (giây) nấc 1 chờ câu đầu đủ để đọc TTS trước khi phát câu đệm (`0` để tắt)           |
-| `THINKING_ACK_TEXT`                    | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."`    | Câu đệm chờ nấc 1 phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`)             |
-| `THINKING_ACK_SECOND_DELAY_SECONDS`    | `5.0`                                                      | Độ trễ bổ sung (giây) nấc 2 sau nấc 1 nếu vẫn chưa có câu đủ để đọc (`0` để tắt nấc 2)      |
-| `THINKING_ACK_SECOND_TEXT`             | `"Hệ thống đang tra cứu tài liệu chi tiết, ..."`           | Câu đệm chờ nấc 2 phát qua TTS khi tra cứu tài liệu/tool kéo dài                            |
-| `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
-| `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
-| `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                                      | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận                                     |
-| `SMART_TURN_FALLBACK_SECONDS`          | `5.0`                                                      | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt                             |
-| `NO_SMART_TURN_SILENCE_SECONDS`        | `1.5`                                                      | Thời gian im lặng (giây) chốt lượt khi không có model Smart Turn                                  |
-| `SMART_TURN_MAX_WORKERS`               | `2`                                                        | Số worker threads trong ThreadPool cho Smart Turn                                                        |
+| Biến môi trường | Mặc định | Mô tả |
+| :--- | :--- | :--- |
+| `APP_HOST` | `127.0.0.1` | Host chạy FastAPI server |
+| `APP_PORT` | `8000` | Port chạy FastAPI server |
+| `APP_LOG_LEVEL` | `INFO` | Mức log hệ thống (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `APP_RELOAD` | `false` | Tự động reload uvicorn khi phát triển (`true`/`false`) |
+| `LLM_CHAT_COMPLETIONS_URL` | `https://ai.vnpost.vn/vllm-qwen38-27b/v1/chat/completions` | OpenAI-compatible chat completions endpoint của LLM |
+| `LLM_MODEL` | `""` | Tên model LLM (để trống nếu vLLM tự định tuyến) |
+| `LLM_TEMPERATURE` | `0` | Độ sáng tạo của câu trả lời LLM |
+| `LLM_REASONING_EFFORT` | `low` | Mức reasoning effort gửi kèm payload LLM |
+| `LLM_TIMEOUT_SECONDS` | `90` | Timeout tối đa cho lượt stream LLM |
+| `STT_WS_URL` | `wss://ai.vnpost.vn/qwen3-asr-1p7b/v1/stream` | WebSocket streaming endpoint của Qwen3-ASR |
+| `STT_MODEL` | `qwen3-asr-1p7b-ft` | Tên mô hình nhận diện giọng nói |
+| `STT_LANGUAGE` | `Vietnamese` | Ngôn ngữ nhận diện giọng nói |
+| `STT_SAMPLE_RATE` | `16000` | Tần số lấy mẫu đầu vào cho STT (cố định `16000 Hz`, đồng bộ FE & Smart Turn) |
+| `STT_VAD` | `silero` | Cơ chế VAD phía STT server |
+| `STT_MAX_RETRIES` | `2` | Số lần retry tối đa khi kết nối STT bị quá tải/lỗi tạm |
+| `STT_CONNECT_TIMEOUT` | `10.0` | Tổng timeout (giây) cho kết nối STT bao gồm handshake `ready` và các lần retry |
+| `STT_FINISH_TIMEOUT` | `5.0` | Timeout (giây) chờ gói `final` sau khi gửi `finish` |
+| `TTS_BASE_URL` | `https://ai.vnpost.vn/zero-tts` | Base URL dịch vụ Zero-TTS |
+| `TTS_STREAM_PATH` | `/tts/stream` | Đường dẫn API stream TTS |
+| `TTS_VOICE` | `maichi` | Giọng đọc mặc định của Zero-TTS |
+| `TTS_TIMEOUT_SECONDS` | `90` | Timeout tối đa (giây) cho request TTS stream |
+| `TTS_SAMPLE_RATE` | `48000` | Tần số âm thanh trả về từ TTS (Hz) |
+| `TTS_SPLIT_LIMIT` | `450` | Giới hạn ký tự tối đa mỗi đoạn gửi sang TTS |
+| `TTS_MIN_CHARS` | `8` | Ngưỡng ký tự tối thiểu trước khi xuất câu TTS |
+| `VOICE_MAX_HISTORY_PAIRS` | `8` | Số cặp hội thoại user/assistant tối đa lưu trong RAM |
+| `TURN_MAX_AUDIO_BYTES` | `256000` | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn |
+| `TURN_NO_SPEECH_TIMEOUT_SECONDS` | `12.0` | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE` |
+| `THINKING_ACK_DELAY_SECONDS` | `2.5` | Độ trễ (giây) nấc 1 chờ câu đầu đủ để đọc TTS trước khi phát câu đệm (`0` để tắt) |
+| `THINKING_ACK_TEXT` | `"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."` | Câu đệm chờ nấc 1 phát qua TTS khi LLM/Mipo xử lý lâu (không lưu vào `history`) |
+| `THINKING_ACK_SECOND_DELAY_SECONDS` | `5.0` | Độ trễ bổ sung (giây) nấc 2 sau nấc 1 nếu vẫn chưa có câu đủ để đọc (`0` để tắt nấc 2) |
+| `THINKING_ACK_SECOND_TEXT` | `"Hệ thống đang tra cứu tài liệu chi tiết, ..."` | Câu đệm chờ nấc 2 phát qua TTS khi tra cứu tài liệu/tool kéo dài |
+| `SMART_TURN_MODEL_PATH` | `models/smart-turn-v3.2-cpu.onnx` | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án) |
+| `SMART_TURN_THRESHOLD` | `0.70` | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0) |
+| `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0` | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận |
+| `SMART_TURN_FALLBACK_SECONDS` | `5.0` | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt |
+| `NO_SMART_TURN_SILENCE_SECONDS` | `1.5` | Thời gian im lặng (giây) chốt lượt khi không có model Smart Turn |
+| `SMART_TURN_MAX_WORKERS` | `2` | Số worker threads trong ThreadPool cho Smart Turn |
 
 ---
 
@@ -146,13 +146,17 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 2. Tải mô hình Smart Turn v3.2 ONNX (Backend)
+### 2. Tải các mô hình ONNX (Backend & Frontend)
 
-Mô hình phát hiện ngắt lượt thông minh phía backend được cung cấp tại Hugging Face: [pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3) (riêng model Silero VAD v5 cho trình duyệt đã đi kèm sẵn trong `frontend/vendor/silero_vad.onnx`).
+Các file `*.onnx` được liệt kê trong `.gitignore` (không commit lên Git), vì vậy cần tải về cục bộ trước khi chạy lần đầu hoặc trước khi build Docker.
+
+#### 2.1. Smart Turn v3.2 ONNX (Backend)
+
+Mô hình phát hiện ngắt lượt thông minh phía backend được cung cấp tại Hugging Face: [pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3).
 
 Dự án sử dụng mặc định file `models/smart-turn-v3.2-cpu.onnx` (~8.7 MB):
 
-#### Cách 1: Sử dụng PowerShell (Khuyên dùng trên Windows)
+##### Cách 1: Sử dụng PowerShell (Khuyên dùng trên Windows)
 
 ```powershell
 # Tạo thư mục models nếu chưa có
@@ -162,22 +166,46 @@ if (!(Test-Path -Path "models")) { New-Item -ItemType Directory -Path "models" }
 Invoke-WebRequest -Uri "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx" -OutFile "models/smart-turn-v3.2-cpu.onnx"
 ```
 
-#### Cách 2: Sử dụng `curl` (Linux / macOS / Git Bash / Command Prompt)
+##### Cách 2: Sử dụng `curl` (Linux / macOS / Git Bash / Command Prompt)
 
 ```bash
 mkdir -p models
 curl -L -o models/smart-turn-v3.2-cpu.onnx https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx
 ```
 
-#### Cách 3: Sử dụng Python (`huggingface_hub`)
+##### Cách 3: Sử dụng Python (`huggingface_hub`)
 
 ```powershell
 python -c "from huggingface_hub import hf_hub_download; hf_hub_download(repo_id='pipecat-ai/smart-turn-v3', filename='smart-turn-v3.2-cpu.onnx', local_dir='models')"
 ```
 
 > [!NOTE]
+>
 > - **Phiên bản GPU:** Nếu muốn chạy inference trên GPU với `smart-turn-v3.2-gpu.onnx` (~32.4 MB), tải file tương ứng và khai báo trong file `.env`: `SMART_TURN_MODEL_PATH=models/smart-turn-v3.2-gpu.onnx`.
 > - **Cơ chế Fallback:** Nếu file mô hình không tồn tại trong thư mục `models/`, backend cảnh báo trong log và tự động fallback sang đếm ngược im lặng ngắn hơn (`NO_SMART_TURN_SILENCE_SECONDS`, mặc định `1.5s`, thay cho `SMART_TURN_FALLBACK_SECONDS = 5.0s`), đảm bảo bot vẫn tự ngắt lượt nhanh chóng.
+
+#### 2.2. Silero VAD v5 ONNX (Frontend — Barge-in)
+
+Mô hình nhận diện giọng nói phía trình duyệt (dùng cho tính năng ngắt lời Barge-in) được cung cấp tại GitHub [snakers4/silero-vad (v5.1.2)](https://github.com/snakers4/silero-vad/tree/v5.1.2).
+
+Đặt file tại `frontend/vendor/silero_vad.onnx` (~2.2 MB):
+
+##### Cách 1: Sử dụng PowerShell (Windows)
+
+```powershell
+Invoke-WebRequest -Uri "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx" -OutFile "frontend/vendor/silero_vad.onnx"
+```
+
+##### Cách 2: Sử dụng `curl` (Linux / macOS / Git Bash)
+
+```bash
+curl -L -o frontend/vendor/silero_vad.onnx https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx
+```
+
+> [!NOTE]
+>
+> - **Cơ chế Fallback:** Nếu thiếu `frontend/vendor/silero_vad.onnx`, trình duyệt chỉ ghi cảnh báo trong Console và tạm tắt **Barge-in tự động**; thu âm và hội thoại bình thường vẫn hoạt động.
+> - **Khi chạy Docker Compose:** Cần tải sẵn `frontend/vendor/silero_vad.onnx` trước khi chạy `docker compose up --build` để image `frontend` đóng gói kèm model.
 
 ### 3. Kiểm tra bộ kiểm thử (Unit tests & Linting)
 

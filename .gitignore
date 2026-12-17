@@ -23,9 +23,8 @@ env/
 data/
 docs/superpowers/
 
-# ONNX model files (giữ lại silero_vad.onnx ~2 MB đi kèm frontend/vendor/)
+# ONNX model files (Smart Turn phía backend & Silero VAD v5 phía frontend)
 *.onnx
-!frontend/vendor/silero_vad.onnx
 
 # Environment variables
 .env
