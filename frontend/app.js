@@ -1,6 +1,6 @@
 /**
  * Voicebot Demo - UI & WebSocket Controller (app.js)
- * Tách phần Web Audio / AEC / playback sang audio.js và AudioWorklet sang mic-processor.js.
+ * Toàn bộ lớp Web Audio, AEC, AudioWorklet và Silero VAD v5 nằm gọn trong audio.js.
  */
 
 (() => {
@@ -72,6 +72,7 @@
 
     const audio = window.createVoiceAudio({
         log,
+        getVadModelUrl: () => resolveVadModelUrl(),
         onPlaybackChange: () => {
             if (awaitingPlaybackEnd && !audio.isPlaying()) queueNextTurn(true);
             refreshState();
@@ -104,6 +105,12 @@
             return `${proto}${location.hostname}:8000/ws/voice`;
         }
         return `${proto}${location.host}/ws/voice`;
+    }
+
+    function resolveVadModelUrl() {
+        return resolveWsUrl()
+            .replace(/^ws/i, "http")
+            .replace(/\/ws\/voice(?:\?.*)?$/, "/models/silero_vad.onnx");
     }
 
     function shouldIgnoreEvent(m) {
@@ -355,7 +362,7 @@
         try {
             await audio.ensureReady();
         } catch (e) {
-            return setErr("Không thể khởi tạo micro / Silero VAD: " + e.message);
+            return setErr("Không thể khởi tạo micro: " + e.message);
         } finally {
             btnTalk.disabled = false;
         }

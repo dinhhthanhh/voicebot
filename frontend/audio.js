@@ -1,17 +1,292 @@
 /**
- * Quản lý Web Audio API, WebRTC AEC loopback, AudioWorklet 1 chế độ (mic-processor.js),
- * vòng đệm pre-roll ~416 ms, Silero VAD Barge-in (vad.js) và hàng đợi phát PCM.
+ * Trọn gói lớp âm thanh Frontend (chỉ có 1 chế độ chạy liên tục duy nhất, không chuyển mode):
+ * - Web Audio API, WebRTC AEC loopback & bộ lọc micro (HPF 85 Hz + Butterworth LPF 7.2 kHz).
+ * - AudioWorklet `mic-processor` (nạp qua Blob URL): resample 16 kHz (512 mẫu / 32 ms) + đo ref TTS.
+ * - Silero VAD v5 ONNX (onnxruntime-web WASM) + cổng chống vọng loa cho Barge-in.
+ * - Vòng đệm pre-roll ~416 ms, gom khung 100 ms gửi STT và hàng đợi phát PCM loa.
  */
 
 (() => {
+    // =========================================================================
+    // CẤU HÌNH SILERO VAD & NGƯỠNG CHỐNG VỌNG LOA (chỉnh độ nhạy Barge-in tại đây)
+    // =========================================================================
+    const TARGET_SR = 16000;
+    const VAD_FRAME_SAMPLES = 512;      // 32 ms @ 16 kHz (kích thước chuẩn Silero VAD v5)
+    const VAD_CONTEXT_SAMPLES = 64;     // 64 mẫu ngữ cảnh đầu khung (64 + 512 = 576)
+    const VAD_STATE_SIZE = 2 * 1 * 128; // Shape state LSTM Silero VAD v5: [2, 1, 128]
+    const WASM_PATH = "vendor/";
+
+    // 1) Ngưỡng xác suất giọng người từ Silero VAD v5 (0.0 -> 1.0)
+    //    - Giảm = nhạy hơn; tăng = lọc tạp âm chặt hơn
+    const VAD_PROB_QUIET = 0.50;        // Khi loa bot đang im (thinking / chờ 600 ms)
+    const VAD_PROB_SPEAKING = 0.60;     // Khi loa bot đang phát (speaking)
+
+    // 2) Số khung 32 ms liên tiếp xác nhận người nói (tăng lên 4-5 nếu muốn chắc hơn)
+    const CONFIRM_AEC = 3;              // 3 khung = 96 ms (có WebRTC AEC)
+    const CONFIRM_NO_AEC = 4;           // 4 khung = 128 ms (không có AEC)
+    const TRIGGER_COOLDOWN_FRAMES = 8;  // 256 ms nghỉ sau khi vừa kích hoạt Barge-in
+
+    // 3) Cổng chống vọng loa (Silero VAD thấy giọng bot cũng là giọng người nên cần lọc vọng):
+    //    micRms >= max(MIN_RMS_SPEAKING, ttsRefEnv * echoFactor)
+    //    - Mở loa to bị tự ngắt nhầm -> TĂNG ECHO_FACTOR_AEC lên (vd 0.05 - 0.06)
+    //    - Nói bình thường khó ngắt khi bot đọc to -> GIẢM ECHO_FACTOR_AEC hoặc MIN_RMS_SPEAKING
+    const MIN_RMS_QUIET = 0.005;
+    const MIN_RMS_SPEAKING = 0.009;
+    const ECHO_FACTOR_AEC = 0.04;
+    const ECHO_FACTOR_AEC_GUARD = 0.07;
+    const ECHO_FACTOR_NO_AEC = 0.22;
+    const ECHO_FACTOR_NO_AEC_GUARD = 0.32;
+    const REF_HOLD_FRAMES = 8;          // 8 khung = 256 ms giữ đỉnh tham chiếu loa
+    const AEC_GUARD_FRAMES = 5;         // 5 khung = 160 ms siết ngưỡng đầu câu TTS
+    const REF_ACTIVE_RMS = 0.003;
+    const REF_ONSET_RMS = 0.005;
+
+    // 4) Thông số đệm phát/thu âm thanh
     const DEFAULT_TTS_SR = 48000;
     const AEC_SETUP_TIMEOUT_MS = 1500;
     const FLUSH_FALLBACK_MS = 500;
-    const STREAM_CHUNK_SAMPLES = 1600; // 100 ms @ 16 kHz (3200 bytes PCM16LE)
-    const PRE_ROLL_SAMPLES = 6656;     // 13 * 512 = 416 ms @ 16 kHz
+    const STREAM_CHUNK_SAMPLES = 1600;  // 100 ms @ 16 kHz (3200 bytes PCM16LE)
+    const PRE_ROLL_SAMPLES = 6656;      // 13 * 512 = 416 ms @ 16 kHz
     const MAX_VAD_QUEUE = 4;
 
-    function createVoiceAudio({ onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
+    // Nguồn AudioWorkletProcessor nạp nội tuyến qua Blob URL (1 chế độ thu liên tục duy nhất)
+    const MIC_WORKLET_SOURCE = `
+const TARGET_SR = ${TARGET_SR};
+const VAD_FRAME_SAMPLES = ${VAD_FRAME_SAMPLES};
+class MicProcessor extends AudioWorkletProcessor {
+    constructor(options) {
+        super(options);
+        this.inputSampleRate = (typeof sampleRate !== "undefined" ? sampleRate : 0)
+            || options?.processorOptions?.sampleRate || 48000;
+        this.resamplePhase = 0;
+        this.resamplePrevSample = null;
+        this.buf = new Float32Array(VAD_FRAME_SAMPLES);
+        this.fill = 0;
+        this.refSq = 0;
+        this.refSamples = 0;
+        this.stopped = false;
+        this.port.onmessage = (e) => {
+            const cmd = e.data || {};
+            if (cmd.type === "flush") {
+                if (this.fill > 0) {
+                    const samples = this.buf.slice(0, this.fill);
+                    this.fill = 0;
+                    this.port.postMessage({ type: "flush_done", samples }, [samples.buffer]);
+                } else {
+                    this.port.postMessage({ type: "flush_done", samples: null });
+                }
+            } else if (cmd.type === "stop") {
+                this.stopped = true;
+            }
+        };
+    }
+    _emitFrame() {
+        const samples = this.buf;
+        this.buf = new Float32Array(VAD_FRAME_SAMPLES);
+        this.fill = 0;
+        const refRms = this.refSamples > 0 ? Math.sqrt(this.refSq / this.refSamples) : 0;
+        this.refSq = 0;
+        this.refSamples = 0;
+        this.port.postMessage({ type: "frame", samples, refRms }, [samples.buffer]);
+    }
+    process(inputs) {
+        if (this.stopped) return false;
+        const micChunk = inputs[0]?.[0];
+        const refChunk = inputs[1]?.[0];
+        if (refChunk?.length) {
+            let sq = 0;
+            for (let i = 0; i < refChunk.length; i++) sq += refChunk[i] * refChunk[i];
+            this.refSq += sq;
+            this.refSamples += refChunk.length;
+        }
+        if (!micChunk?.length) return true;
+        const ratio = this.inputSampleRate / TARGET_SR;
+        let pos = this.resamplePhase;
+        while (pos < micChunk.length - 1) {
+            const idx = Math.floor(pos);
+            const p0 = pos < 0 ? (this.resamplePrevSample ?? micChunk[0]) : micChunk[idx];
+            const p1 = pos < 0 ? micChunk[0] : micChunk[idx + 1];
+            const frac = pos < 0 ? pos + 1 : pos - idx;
+            this.buf[this.fill++] = p0 + (p1 - p0) * frac;
+            if (this.fill === VAD_FRAME_SAMPLES) this._emitFrame();
+            pos += ratio;
+        }
+        this.resamplePhase = pos - micChunk.length;
+        this.resamplePrevSample = micChunk[micChunk.length - 1];
+        return true;
+    }
+}
+registerProcessor("mic-processor", MicProcessor);
+`;
+
+    // =========================================================================
+    // Silero VAD v5 ONNX (WASM) + cổng chống vọng loa
+    // =========================================================================
+    let sharedVadSessionPromise = null;
+    let sharedVadModelUrl = null;
+
+    async function loadSharedVadSession(modelUrl, log) {
+        if (sharedVadSessionPromise && sharedVadModelUrl === modelUrl) return sharedVadSessionPromise;
+        sharedVadModelUrl = modelUrl;
+        sharedVadSessionPromise = (async () => {
+            if (typeof window.ort === "undefined") {
+                throw new Error("Chưa nạp onnxruntime-web (vendor/ort.wasm.min.js).");
+            }
+            window.ort.env.wasm.numThreads = 1;
+            window.ort.env.wasm.wasmPaths = new URL(WASM_PATH, window.location.href).href;
+            log(`Đang nạp model Silero VAD v5 (${modelUrl})...`, "info");
+            const session = await window.ort.InferenceSession.create(modelUrl, {
+                executionProviders: ["wasm"],
+            });
+            log("Đã sẵn sàng Silero VAD v5 ONNX trên trình duyệt.", "info");
+            return session;
+        })().catch((err) => {
+            sharedVadSessionPromise = null;
+            sharedVadModelUrl = null;
+            throw err;
+        });
+        return sharedVadSessionPromise;
+    }
+
+    function createSileroVad({ getModelUrl, log }) {
+        let session = null;
+        let srTensor = null;
+        let stateTensor = null;
+        const context = new Float32Array(VAD_CONTEXT_SAMPLES);
+        const inputBuf = new Float32Array(VAD_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES);
+
+        const refHistory = new Float32Array(REF_HOLD_FRAMES);
+        let refHistIdx = 0;
+        let prevRefEnv = 0;
+        let aecGuardFrames = 0;
+        let onsetFrames = 0;
+        let onsetMisses = 0;
+        let cooldownFrames = 0;
+
+        function resetPlaybackRef() {
+            refHistory.fill(0);
+            refHistIdx = 0;
+            prevRefEnv = 0;
+            aecGuardFrames = 0;
+        }
+
+        function resetState() {
+            context.fill(0);
+            if (typeof window.ort !== "undefined") {
+                stateTensor = new window.ort.Tensor("float32", new Float32Array(VAD_STATE_SIZE), [2, 1, 128]);
+            }
+            onsetFrames = 0;
+            onsetMisses = 0;
+            cooldownFrames = 0;
+            resetPlaybackRef();
+        }
+
+        async function ensureLoaded() {
+            const url = typeof getModelUrl === "function" ? getModelUrl() : "models/silero_vad.onnx";
+            session = await loadSharedVadSession(url, log);
+            if (!srTensor) {
+                srTensor = new window.ort.Tensor("int64", BigInt64Array.from([BigInt(TARGET_SR)]), []);
+            }
+            if (!stateTensor) {
+                stateTensor = new window.ort.Tensor("float32", new Float32Array(VAD_STATE_SIZE), [2, 1, 128]);
+            }
+        }
+
+        function advanceRefEnvelope(refRms) {
+            refHistory[refHistIdx] = refRms;
+            refHistIdx = (refHistIdx + 1) % REF_HOLD_FRAMES;
+            let maxRef = 0;
+            for (let i = 0; i < REF_HOLD_FRAMES; i++) {
+                if (refHistory[i] > maxRef) maxRef = refHistory[i];
+            }
+            if (prevRefEnv < REF_ACTIVE_RMS && maxRef >= REF_ONSET_RMS) {
+                aecGuardFrames = AEC_GUARD_FRAMES;
+            } else if (aecGuardFrames > 0) {
+                aecGuardFrames--;
+            }
+            prevRefEnv = maxRef;
+            return maxRef;
+        }
+
+        function calcRms(samples) {
+            let sq = 0;
+            for (let i = 0; i < samples.length; i++) sq += samples[i] * samples[i];
+            return Math.sqrt(sq / samples.length);
+        }
+
+        async function processFrame(samples, refRms, { aecActive = true, isPlaying = false } = {}) {
+            if (!session || !samples || samples.length !== VAD_FRAME_SAMPLES) {
+                return { triggered: false, prob: 0 };
+            }
+            const ttsRefEnv = advanceRefEnvelope(refRms);
+            const micRms = calcRms(samples);
+
+            // Ghép 64 mẫu ngữ cảnh trước + 512 mẫu hiện tại -> [1, 576] đúng chuẩn Silero VAD v5
+            inputBuf.set(context, 0);
+            inputBuf.set(samples, VAD_CONTEXT_SAMPLES);
+            context.set(samples.subarray(VAD_FRAME_SAMPLES - VAD_CONTEXT_SAMPLES));
+
+            const inputTensor = new window.ort.Tensor("float32", inputBuf, [1, VAD_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES]);
+            const results = await session.run({ input: inputTensor, state: stateTensor, sr: srTensor });
+            const prob = Number(results.output.data[0]);
+            stateTensor = results.stateN;
+
+            if (cooldownFrames > 0) {
+                cooldownFrames--;
+                onsetFrames = 0;
+                onsetMisses = 0;
+                return { triggered: false, prob };
+            }
+
+            const ttsBusy = isPlaying || ttsRefEnv >= REF_ACTIVE_RMS;
+            const probThresh = ttsBusy ? VAD_PROB_SPEAKING : VAD_PROB_QUIET;
+            const echoFactor = aecActive
+                ? (aecGuardFrames > 0 ? ECHO_FACTOR_AEC_GUARD : ECHO_FACTOR_AEC)
+                : (aecGuardFrames > 0 ? ECHO_FACTOR_NO_AEC_GUARD : ECHO_FACTOR_NO_AEC);
+            const rmsThresh = ttsBusy
+                ? Math.max(MIN_RMS_SPEAKING, ttsRefEnv * echoFactor)
+                : MIN_RMS_QUIET;
+            const requiredFrames = aecActive ? CONFIRM_AEC : CONFIRM_NO_AEC;
+
+            if (prob < probThresh || micRms < rmsThresh) {
+                const maxMisses = onsetFrames >= 2 ? 1 : 0;
+                if (onsetMisses < maxMisses) {
+                    onsetMisses++;
+                    return { triggered: false, prob };
+                }
+                onsetFrames = 0;
+                onsetMisses = 0;
+                return { triggered: false, prob };
+            }
+
+            onsetMisses = 0;
+            if (++onsetFrames < requiredFrames) {
+                return { triggered: false, prob };
+            }
+
+            onsetFrames = 0;
+            onsetMisses = 0;
+            cooldownFrames = TRIGGER_COOLDOWN_FRAMES;
+            return {
+                triggered: true,
+                prob,
+                metrics: {
+                    sileroProb: Number(prob.toFixed(3)),
+                    micRms: Number(micRms.toFixed(4)),
+                    rmsThresh: Number(rmsThresh.toFixed(4)),
+                    ttsRefEnv: Number(ttsRefEnv.toFixed(4)),
+                    aec: aecActive,
+                },
+            };
+        }
+
+        return { ensureLoaded, processFrame, resetPlaybackRef, resetState };
+    }
+
+    // =========================================================================
+    // Quản lý Web Audio, AEC Loopback, Pre-roll & Phát PCM
+    // =========================================================================
+    function createVoiceAudio({ getVadModelUrl, onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
         let audioCtx = null;
         let micStream = null;
         let micSource = null;
@@ -31,15 +306,13 @@
         let playHead = 0;
         const playingSources = new Set();
 
-        // Vòng đệm pre-roll luôn ghi liên tục + bộ gom khung 100 ms gửi STT
         const preRollRing = new Int16Array(PRE_ROLL_SAMPLES);
         let ringWrite = 0;
         let ringCount = 0;
         const streamBuf = new Int16Array(STREAM_CHUNK_SAMPLES + 1024);
         let streamFill = 0;
 
-        // Hàng đợi suy luận tuần tự cho Silero VAD v5 (ONNX WASM không chạy song song trên cùng session)
-        const sileroVad = window.createSileroBargeIn({ log });
+        const sileroVad = createSileroVad({ getModelUrl: getVadModelUrl, log });
         const vadQueue = [];
         let vadRunning = false;
         let vadGeneration = 0;
@@ -149,7 +422,6 @@
                     if (res.triggered) {
                         const preRollPcm = extractPreRollPcm();
                         if (onBargeIn(preRollPcm, res.metrics)) {
-                            // Xóa phần đệm lẻ đã nằm trong preRollPcm để stream nối tiếp không bị trùng mẫu
                             streamFill = 0;
                             sileroVad.resetPlaybackRef();
                         }
@@ -275,10 +547,27 @@
             }
         }
 
+        async function registerMicWorklet() {
+            if (workletRegistered) return;
+            const blob = new Blob([MIC_WORKLET_SOURCE], { type: "application/javascript" });
+            const blobUrl = URL.createObjectURL(blob);
+            try {
+                await audioCtx.audioWorklet.addModule(blobUrl);
+                workletRegistered = true;
+            } finally {
+                URL.revokeObjectURL(blobUrl);
+            }
+        }
+
         async function ensureReady() {
             if (!audioCtx) audioCtx = new AudioContext();
             if (audioCtx.state === "suspended") await audioCtx.resume();
-            await Promise.all([setupAecLoopback(), sileroVad.ensureLoaded()]);
+            await Promise.all([
+                setupAecLoopback(),
+                sileroVad.ensureLoaded().catch((err) => {
+                    log(`Không nạp được Silero VAD v5 (${err.message}); tạm tắt Barge-in tự động.`, "warn");
+                }),
+            ]);
             if (micStream && processorNode) return;
             if (micStream) releaseMic();
 
@@ -309,12 +598,7 @@
                 hp.connect(lp1);
                 lp1.connect(lp2);
 
-                if (!workletRegistered) {
-                    const workletUrl = new URL("mic-processor.js?v=4", window.location.href).href;
-                    await audioCtx.audioWorklet.addModule(workletUrl);
-                    workletRegistered = true;
-                }
-
+                await registerMicWorklet();
                 resetAudioBuffers();
                 sileroVad.resetState();
 

@@ -35,13 +35,13 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 
 ### 4. Giao diện Web Audio Hiện đại & Ngắt lời (Barge-in)
 
-- **Web Audio API & AudioWorklet (`frontend/audio.js` + `frontend/mic-processor.js`):** Thu âm micro qua chuỗi lọc (AEC trình duyệt + highpass 85 Hz + Butterworth lowpass bậc 4 tại 7.2 kHz), resample sang 16 kHz PCM16LE gửi backend STT; phát stream PCM 16-bit 48 kHz từ Zero-TTS với hàng đợi mượt mà.
+- **Web Audio API & AudioWorklet (`frontend/audio.js`):** Thu âm micro qua chuỗi lọc (AEC trình duyệt + highpass 85 Hz + Butterworth lowpass bậc 4 tại 7.2 kHz), resample sang 16 kHz PCM16LE gửi backend STT; phát stream PCM 16-bit 48 kHz từ Zero-TTS với hàng đợi mượt mà.
 - **Chống dội âm đa tầng (AEC Loopback + TTS Reference):** Thiết lập loopback `RTCPeerConnection` để hỗ trợ Acoustic Echo Cancellation trình duyệt, đồng thời đưa tín hiệu tham chiếu TTS vào Input 1 của `MicProcessor` kết hợp cửa sổ bảo vệ AEC để chống kích hoạt nhầm do echo.
 - **Phát hiện giọng người bằng Silero VAD v5 ONNX & Pre-roll Ring Buffer (~416 ms):**
-  - Micro chỉ chạy **một chế độ liên tục duy nhất** (`mic-processor.js` không chuyển mode), luôn xuất khung `512` mẫu (`32 ms` @ 16 kHz) và đo tín hiệu loa tham chiếu ở Input 1.
-  - Module `frontend/vad.js` chạy model **Silero VAD v5 ONNX** ngay trên trình duyệt (`onnxruntime-web` WASM trong `frontend/vendor/`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`), cùng vòng đệm pre-roll `416 ms` (`6656` mẫu @ 16 kHz) trong `audio.js` để không mất âm đầu khi ngắt lời.
+  - Micro chỉ chạy **một chế độ liên tục duy nhất** (`MicProcessor` inline qua `Blob URL` trong `frontend/audio.js`, không chuyển mode), luôn xuất khung `512` mẫu (`32 ms` @ 16 kHz) và đo tín hiệu loa tham chiếu ở Input 1.
+  - `frontend/audio.js` chạy trực tiếp model **Silero VAD v5 ONNX** trên trình duyệt (`onnxruntime-web` WASM trong `frontend/vendor/`, tải `models/silero_vad.onnx` qua `GET /models/silero_vad.onnx`) kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) và xác nhận `3–4` khung liên tiếp (`96–128 ms`), cùng vòng đệm pre-roll `416 ms` (`6656` mẫu @ 16 kHz) để không mất âm đầu khi ngắt lời.
 - **Cơ chế Barge-in & Lọc lượt thoại cũ (`turn_id`):**
-  - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll 400 ms cùng luồng audio mới lên backend.
+  - Khi người dùng bắt đầu nói, frontend (`app.js` + `audio.js`) lập tức dừng playback, xóa audio queue, đánh dấu bỏ qua `turn_id` cũ (`ignoredTurnId`), đặt `waitingForListening` và gửi `turn.interrupt` trước rồi đẩy pre-roll `416 ms` cùng luồng audio mới lên backend.
   - Backend hủy các `active_tasks` của lượt cũ (giữ nguyên WebSocket session và `history` đã lưu), tạo `TurnState` mới với một hàng đợi `audio_queue` duy nhất và mở kết nối Qwen3-ASR mới theo nhu cầu trong `_run_stt_turn` để giữ trọn âm đầu FIFO trong lúc STT bắt tay.
   - Vẫn hỗ trợ nút **Dừng nói** (`session.cancel`) thủ công và tự động chuyển sang lượt nghe tiếp theo sau khi bot đọc xong.
 
@@ -53,23 +53,22 @@ Hệ thống trợ lý giọng nói đàm thoại thời gian thực độ trễ
 voice-bot/
 ├── backend/                    # Backend FastAPI & Voice Gateway
 │   ├── config.py               # Quản lý cấu hình tập trung & biến môi trường
-│   ├── main.py                 # FastAPI app, /health & WebSocket endpoint /ws/voice
+│   ├── main.py                 # FastAPI app, /health, /models/silero_vad.onnx & WebSocket /ws/voice
 │   ├── prompt.txt              # System prompt mặc định cho trợ lý VNPost
 │   ├── services.py             # Client kết nối STT (ASR), LLM, Zero-TTS, Smart Turn ONNX
 │   ├── text_processing.py      # Chuẩn hóa văn bản STT/TTS, TTSStreamer & regex
 │   ├── voice.py                # State machine, session, pipeline quản lý lượt thoại (turn)
 │   └── .env.example            # File mẫu cấu hình biến môi trường
 ├── frontend/                   # Giao diện Web demo
-│   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh & proxy /ws/voice
-│   ├── nginx.conf              # Cấu hình Nginx (static + WebSocket proxy tới voicebot:8000)
+│   ├── Dockerfile              # Image Nginx phục vụ frontend tĩnh & proxy tới backend
+│   ├── nginx.conf              # Cấu hình Nginx (static + proxy /ws/voice & /models/silero_vad.onnx)
 │   ├── index.html              # HTML giao diện chat & voice controls
-│   ├── vad.js                  # Silero VAD v5 ONNX (WASM) + cổng chống vọng loa cho Barge-in
-│   ├── audio.js                # Web Audio API, WebRTC AEC loopback, pre-roll & hàng đợi phát PCM
+│   ├── audio.js                # Trọn gói Web Audio: WebRTC AEC, AudioWorklet (Blob URL), Silero VAD v5 ONNX, pre-roll & phát PCM
 │   ├── app.js                  # WebSocket client, điều phối giao diện, barge-in & lọc turn cũ
-│   ├── mic-processor.js        # AudioWorklet 1 chế độ liên tục: resample 16 kHz (512 mẫu/32 ms) + đo ref TTS
-│   ├── vendor/                 # onnxruntime-web (WASM) & model silero_vad.onnx (v5) chạy offline
+│   ├── vendor/                 # Thư viện onnxruntime-web (WASM) chạy offline trên trình duyệt
 │   └── style.css               # Giao diện trực quan hiện đại
-├── models/                     # Thư mục chứa mô hình ONNX
+├── models/                     # Thư mục chứa các mô hình ONNX (mount read-only vào Docker)
+│   ├── silero_vad.onnx         # Silero VAD v5 cho Barge-in phía trình duyệt (tải từ snakers4/silero-vad)
 │   └── smart-turn-v3.2-cpu.onnx# Smart Turn v3.2 (tải từ Hugging Face pipecat-ai/smart-turn-v3)
 ├── docs/                       # Tài liệu chi tiết kiến trúc & giao thức
 │   ├── 01_architecture.md      # Cấu trúc hệ thống, trách nhiệm module & state machine
@@ -120,6 +119,7 @@ Tạo file `.env` tại thư mục `backend/` (hoặc thư mục gốc dự án)
 | `TURN_MAX_AUDIO_BYTES`                 | `256000`                                                   | Dung lượng bộ đệm vòng PCM tối đa (~8s) cho Smart Turn                                            |
 | `TURN_NO_SPEECH_TIMEOUT_SECONDS`       | `12.0`                                                     | Thời gian im lặng tối đa chờ giọng nói đầu vào trước khi về `IDLE`                         |
 | `SMART_TURN_MODEL_PATH`                | `models/smart-turn-v3.2-cpu.onnx`                          | Đường dẫn file mô hình Smart Turn v3.2 ONNX (tự resolve từ gốc dự án)                          |
+| `SILERO_VAD_MODEL_PATH`                | `models/silero_vad.onnx`                                   | Đường dẫn file mô hình Silero VAD v5 ONNX phục vụ Barge-in phía trình duyệt (`/models/silero_vad.onnx`) |
 | `SMART_TURN_THRESHOLD`                 | `0.70`                                                     | Ngưỡng xác suất kết thúc câu của mô hình Smart Turn (0.0 - 1.0)                                 |
 | `SMART_TURN_INFERENCE_TIMEOUT_SECONDS` | `3.0`                                                      | Thời gian tối đa (giây) chờ mô hình Smart Turn chạy suy luận                                     |
 | `SMART_TURN_FALLBACK_SECONDS`          | `5.0`                                                      | Thời gian im lặng (giây) tối đa trước khi tự động kết thúc lượt                             |
@@ -146,11 +146,12 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 2. Tải mô hình Smart Turn v3.2 ONNX
+### 2. Tải các mô hình ONNX (`Smart Turn v3.2` & `Silero VAD v5`)
 
-Mô hình phát hiện ngắt lượt thông minh được cung cấp tại repo Hugging Face: [pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3).
+Cả hai file `.onnx` đều đặt tập trung trong thư mục `models/` ở gốc dự án (không commit vào Git):
 
-Dự án sử dụng mặc định file `smart-turn-v3.2-cpu.onnx` và đặt tại thư mục `models/`. Bạn có thể tải theo một trong các cách sau:
+- **`models/smart-turn-v3.2-cpu.onnx`** (~8.7 MB): phát hiện ngắt lượt thông minh phía backend ([pipecat-ai/smart-turn-v3](https://huggingface.co/pipecat-ai/smart-turn-v3)).
+- **`models/silero_vad.onnx`** (~2.2 MB): phát hiện giọng người cho Barge-in phía trình duyệt ([snakers4/silero-vad](https://github.com/snakers4/silero-vad)), được backend phục vụ qua `GET /models/silero_vad.onnx`.
 
 #### Cách 1: Sử dụng PowerShell (Khuyên dùng trên Windows)
 
@@ -158,8 +159,11 @@ Dự án sử dụng mặc định file `smart-turn-v3.2-cpu.onnx` và đặt t�
 # Tạo thư mục models nếu chưa có
 if (!(Test-Path -Path "models")) { New-Item -ItemType Directory -Path "models" }
 
-# Tải file mô hình CPU (khoảng 8.7 MB)
+# Tải Smart Turn v3.2 CPU (~8.7 MB)
 Invoke-WebRequest -Uri "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx" -OutFile "models/smart-turn-v3.2-cpu.onnx"
+
+# Tải Silero VAD v5 (~2.2 MB)
+Invoke-WebRequest -Uri "https://cdn.jsdelivr.net/gh/snakers4/silero-vad@master/src/silero_vad/data/silero_vad.onnx" -OutFile "models/silero_vad.onnx"
 ```
 
 #### Cách 2: Sử dụng `curl` (Linux / macOS / Git Bash / Command Prompt)
@@ -167,31 +171,18 @@ Invoke-WebRequest -Uri "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/
 ```bash
 mkdir -p models
 curl -L -o models/smart-turn-v3.2-cpu.onnx https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx
+curl -L -o models/silero_vad.onnx https://cdn.jsdelivr.net/gh/snakers4/silero-vad@master/src/silero_vad/data/silero_vad.onnx
 ```
 
-#### Cách 3: Sử dụng Python (`huggingface_hub`)
-
-Nếu môi trường đã cài đặt `transformers` / `huggingface_hub`:
+#### Cách 3: Tải Smart Turn qua Python (`huggingface_hub`) hoặc CLI
 
 ```powershell
 python -c "from huggingface_hub import hf_hub_download; hf_hub_download(repo_id='pipecat-ai/smart-turn-v3', filename='smart-turn-v3.2-cpu.onnx', local_dir='models')"
 ```
 
-#### Cách 4: Sử dụng Hugging Face CLI
-
-```powershell
-huggingface-cli download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx --local-dir models
-```
-
-#### Cách 5: Tải thủ công từ giao diện Hugging Face
-
-1. Truy cập [pipecat-ai/smart-turn-v3 Files](https://huggingface.co/pipecat-ai/smart-turn-v3/tree/main).
-2. Nhấn vào file **`smart-turn-v3.2-cpu.onnx`** và chọn **Download**.
-3. Lưu file vào đường dẫn `models/smart-turn-v3.2-cpu.onnx` trong thư mục dự án.
-
 > [!NOTE]
-> - **Phiên bản GPU:** Nếu muốn chạy inference trên GPU với `smart-turn-v3.2-gpu.onnx` (~32.4 MB), tải file tương ứng và khai báo trong file `.env`: `SMART_TURN_MODEL_PATH=models/smart-turn-v3.2-gpu.onnx`.
-> - **Cơ chế Fallback:** Nếu file mô hình không tồn tại trong thư mục `models/`, hệ thống sẽ cảnh báo trong log và tự động fallback sang cơ chế đếm ngược im lặng ngắn hơn (`NO_SMART_TURN_SILENCE_SECONDS`, mặc định `1.5s`, thay cho `SMART_TURN_FALLBACK_SECONDS = 5.0s`), đảm bảo bot vẫn tự ngắt lượt nhanh chóng.
+> - **Phiên bản GPU của Smart Turn:** Nếu muốn chạy inference trên GPU với `smart-turn-v3.2-gpu.onnx` (~32.4 MB), tải file tương ứng và khai báo trong file `.env`: `SMART_TURN_MODEL_PATH=models/smart-turn-v3.2-gpu.onnx`.
+> - **Cơ chế Fallback:** Nếu thiếu `smart-turn-v3.2-cpu.onnx`, backend cảnh báo trong log và fallback sang đếm ngược im lặng ngắn hơn (`NO_SMART_TURN_SILENCE_SECONDS`, mặc định `1.5s`). Nếu thiếu `models/silero_vad.onnx`, `GET /models/silero_vad.onnx` trả `404` và trình duyệt vẫn thu âm/nghe bình thường (chỉ tắt Barge-in tự động).
 
 ### 3. Kiểm tra bộ kiểm thử (Unit tests & Linting)
 

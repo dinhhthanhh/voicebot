@@ -7,15 +7,15 @@
 Xây dựng hệ thống Voicebot tiếng Việt thời gian thực độ trễ thấp, tách bạch hoàn toàn giữa backend API/WebSocket và frontend tĩnh. Người dùng nói qua microphone, hệ thống nhận dạng giọng nói streaming (STT), gọi LLM sinh câu trả lời và phát giọng nói streaming (TTS) song song, đồng thời hỗ trợ:
 
 - **Tự động phát hiện kết thúc lượt nói (End-of-Turn):** Silero VAD (phía STT) kết hợp **Smart Turn v3.2 ONNX** cục bộ và timeout im lặng dự phòng.
-- **Ngắt lời tự nhiên (Barge-in):** Phát hiện người dùng bắt đầu nói (Speech Onset) ngay tại frontend AudioWorklet kèm bộ đệm vòng pre-roll 400 ms, dừng loa tức thì và hủy tác vụ LLM/TTS phía backend.
+- **Ngắt lời tự nhiên (Barge-in):** Phát hiện người dùng bắt đầu nói ngay tại frontend `audio.js` (AudioWorklet + Silero VAD v5 ONNX) kèm bộ đệm vòng pre-roll ~416 ms, dừng loa tức thì và hủy tác vụ LLM/TTS phía backend.
 - **Dễ thay thế nhà cung cấp:** Mọi tích hợp STT, LLM, TTS, Smart Turn đều gói gọn trong `backend/services.py` để thay đổi mà không phải viết lại luồng hội thoại trong `backend/voice.py`.
 
 ## 2. Sơ đồ kiến trúc tổng quan
 
 ```mermaid
 flowchart TB
-    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / vad.js / audio.js / app.js / mic-processor.js"]
-    GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /ws/voice)"]
+    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js / vendor/"]
+    GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /models/silero_vad.onnx, /ws/voice)"]
     ORCH["backend/voice.py\nVoiceSession, State Machine & Turn/Barge-in Orchestrator"]
     NLP["backend/text_processing.py\nFiller Filter, Markdown Cleaner, TTS Normalizer & TTSStreamer"]
     ADAPTER["backend/services.py\nSTTClient, llm_stream, tts_stream, SmartTurnDetector"]
@@ -77,7 +77,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Micro["MicProcessor (mic-processor.js)"] -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
+    Micro["MicProcessor (AudioWorklet trong audio.js)"] -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
     WS -- "message['bytes']" --> AudioFrame["handle_audio_frame(pcm_data) (voice.py)"]
 
     AudioFrame --> Check{"State == LISTENING,\nnot finishing & >= 2 bytes?"}
@@ -131,8 +131,8 @@ flowchart TD
 ## 3. Ranh giới trách nhiệm
 
 ### 3.1 `backend/main.py` -- FastAPI & WebSocket Gateway
-- **Chịu trách nhiệm:** Khởi tạo FastAPI và `lifespan` (nạp Smart Turn ONNX khi khởi động, tắt `ThreadPoolExecutor` và `httpx.AsyncClient` khi đóng), cung cấp `/health` và `/ws/voice`, giải mã JSON/binary cơ bản và định tuyến vào `VoiceSession`, đảm bảo gọi `session.close()` khi disconnect.
-- **Không chịu trách nhiệm:** Không serve static frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
+- **Chịu trách nhiệm:** Khởi tạo FastAPI và `lifespan` (nạp Smart Turn ONNX khi khởi động, tắt `ThreadPoolExecutor` và `httpx.AsyncClient` khi đóng), cung cấp `/health`, `/models/silero_vad.onnx` (phục vụ file `models/silero_vad.onnx` kèm header CORS cho trình duyệt) và `/ws/voice`, giải mã JSON/binary cơ bản và định tuyến vào `VoiceSession`, đảm bảo gọi `session.close()` khi disconnect.
+- **Không chịu trách nhiệm:** Không serve giao diện static frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
 
 ### 3.2 `backend/voice.py` -- Voice Session & Turn Orchestrator
 - **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối luồng tuyến tính trên một hàng đợi `TurnState.audio_queue` duy nhất (`_run_stt_turn` → Smart Turn → `_finish_stt` → `_respond` → LLM/TTS), xử lý Barge-in (`interrupt_turn`) giữ trọn FIFO pre-roll 400 ms, quản lý toàn bộ tác vụ nền qua tập `active_tasks` duy nhất, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
@@ -177,10 +177,9 @@ class SmartTurnDetector:
 
 ### 3.6 `frontend/` -- Giao diện & Audio Client (độc lập)
 - `index.html` & `style.css`: Giao diện điều khiển (`Bắt đầu nói`, `Gửi`, `Dừng nói`, `Hội thoại mới`) và hiển thị trạng thái/hội thoại.
-- `vad.js` & `vendor/`: Chạy model **Silero VAD v5 ONNX** trên trình duyệt (`onnxruntime-web` WASM) trên từng khung 512 mẫu (32 ms @ 16 kHz, kèm 64 mẫu context và LSTM `state` liên tục), kết hợp cổng chống vọng loa (`ttsRefEnv * echoFactor`) để phát hiện Barge-in chính xác mà không cần chuyển mode.
-- `audio.js`: Đóng gói lớp Web Audio (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), vòng đệm pre-roll ~416 ms, hàng đợi suy luận tuần tự cho `vad.js`, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
-- `app.js`: Kết nối WebSocket (`resolveWsUrl()`), điều phối DOM, nhận sự kiện từ `audio.js` để kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua hai biến trạng thái `ignoredTurnId` và `waitingForListening`.
-- `mic-processor.js`: `AudioWorkletProcessor` chạy **một chế độ liên tục duy nhất** trên audio thread, resample 16 kHz (512 mẫu / 32 ms) và đo mức RMS tín hiệu loa tham chiếu ở Input 1.
+- `vendor/`: Thư viện `onnxruntime-web` (WASM) chạy suy luận ONNX offline ngay trên trình duyệt.
+- `audio.js`: Đóng gói trọn gói lớp xử lý âm thanh (`window.createVoiceAudio`): `AudioContext`, WebRTC AEC loopback, bộ lọc micro (HPF 85 Hz + Butterworth LPF bậc 4 tại 7.2 kHz), `AudioWorkletProcessor` (`MicProcessor` inline qua `Blob URL`, chạy 1 chế độ liên tục 512 mẫu / 32 ms @ 16 kHz + đo ref TTS ở Input 1), **Silero VAD v5 ONNX** (tải `models/silero_vad.onnx` qua `GET /models/silero_vad.onnx`, kết hợp cổng chống vọng loa `ttsRefEnv * echoFactor`), vòng đệm pre-roll ~416 ms, gom khung 100 ms gửi STT và `flush`/`stopPlayback`/`playPcm`.
+- `app.js`: Chỉ lo UI & WebSocket — kết nối `/ws/voice` (`resolveWsUrl()`), suy ra URL model VAD (`resolveVadModelUrl()`), điều phối DOM, kích hoạt Barge-in tức thì và lọc gọn các sự kiện/chunk trễ qua `ignoredTurnId` và `waitingForListening`.
 
 ## 4. Quản lý Session và Turn
 

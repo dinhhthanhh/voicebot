@@ -8,7 +8,7 @@
 - **Turn (`TurnState`):** Một lượt tương tác gồm pha nghe (`listening`), suy nghĩ (`thinking`) và phát giọng nói (`speaking`), được định danh duy nhất bởi `turn_id`.
 - **STT Session (`STTClient`):** Một kết nối WebSocket tới Qwen3-ASR mở theo nhu cầu cho từng lượt nghe (`start` → binary PCM → `finish` → `final` → đóng kết nối). Hệ thống **không** giữ kết nối STT dự phòng khi bot đang nói để tránh chiếm slot ASR.
 - **Phân biệt hai cơ chế phát hiện giọng nói:**
-  - **Speech Onset Detection (Frontend `MicProcessor`):** Phát hiện người dùng *bắt đầu nói* trong lúc bot đang `thinking`/`speaking` để kích hoạt **Barge-in** tức thì.
+  - **Speech Onset Detection (Frontend `audio.js` — `MicProcessor` + Silero VAD v5 ONNX):** Phát hiện người dùng *bắt đầu nói* trong lúc bot đang `thinking`/`speaking` để kích hoạt **Barge-in** tức thì.
   - **End-of-Turn Detection (Backend Silero VAD + Smart Turn v3.2 ONNX):** Phát hiện người dùng đã *nói xong* trong pha `listening` để tự động chốt lượt và gọi LLM.
 
 ---
@@ -18,7 +18,7 @@
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant FE as Frontend (app.js + audio.js + MicProcessor)
+    participant FE as Frontend (app.js + audio.js)
     participant GW as main.py
     participant VC as voice.py (VoiceSession)
     participant STT as Qwen3-ASR (Silero VAD)
@@ -83,7 +83,7 @@ sequenceDiagram
 
 ## 3. Luồng Barge-in (Ngắt lời tự nhiên khi bot đang xử lý hoặc phát tiếng)
 
-Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc gọi (không chuyển mode). `MicProcessor` xuất đều khung **32 ms** (`512` mẫu @ 16 kHz) kèm mức năng lượng loa tham chiếu, `audio.js` duy trì vòng đệm pre-roll **416 ms** (`6656` mẫu) và đẩy từng khung qua **Silero VAD v5 ONNX** (`vad.js`).
+Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc gọi (không chuyển mode). Toàn bộ đường ống thu âm (`MicProcessor` inline qua `Blob URL`), vòng đệm pre-roll **416 ms** (`6656` mẫu @ 16 kHz) và **Silero VAD v5 ONNX** đều nằm gọn trong `frontend/audio.js` (tải file `models/silero_vad.onnx` từ backend qua `GET /models/silero_vad.onnx`).
 
 ```mermaid
 sequenceDiagram
@@ -125,7 +125,7 @@ sequenceDiagram
 
 1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
 2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **256 ms** (`REF_HOLD_FRAMES = 8` khung 32 ms) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 5`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
-3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Chạy trực tiếp trên trình duyệt (`frontend/vad.js` + `frontend/vendor/silero_vad.onnx`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
+3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Tích hợp trực tiếp trong `frontend/audio.js` (chạy trên `onnxruntime-web` WASM ở `frontend/vendor/`, tải `models/silero_vad.onnx` qua `GET /models/silero_vad.onnx`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
 
 ---
 

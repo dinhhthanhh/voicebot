@@ -18,7 +18,6 @@ docs/
 tests/
 models/
 *.onnx
-!frontend/vendor/silero_vad.onnx
 .env
 .env.*
 backend/.env

@@ -25,7 +25,6 @@ docs/superpowers/
 
 # ONNX model files
 *.onnx
-!frontend/vendor/silero_vad.onnx
 
 # Environment variables
 .env
