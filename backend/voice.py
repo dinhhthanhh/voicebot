@@ -2,7 +2,7 @@
 
 Quản lý State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), điều phối luồng
 thời gian thực trên một `TurnState.audio_queue` duy nhất (Mic -> STT -> Smart Turn -> LLM -> TTS),
-hỗ trợ Barge-in giữ nguyên FIFO pre-roll 400 ms và lưu lịch sử theo cặp `user`/`assistant`.
+hỗ trợ Barge-in giữ nguyên FIFO pre-roll 416 ms và lưu lịch sử theo cặp `user`/`assistant`.
 """
 
 from __future__ import annotations
@@ -539,7 +539,6 @@ class VoiceSession:
             turn = self.current_turn
             if (
                 turn
-                and turn.stt_ready
                 and self.is_active_turn(turn_id)
                 and self.state == VoiceState.LISTENING
                 and not turn.has_speech
@@ -699,6 +698,11 @@ class VoiceSession:
             await self.emit_event("playback.stop", turn_id=old_turn_id)
             await self.set_state(VoiceState.IDLE, force=True)
 
+    async def complete_playback(self, turn_id: str | None = None) -> None:
+        async with self.turn_lock:
+            if self.is_active_turn(turn_id) and self.state == VoiceState.SPEAKING:
+                await self.set_state(VoiceState.IDLE)
+
     async def handle_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
         if etype == "turn.start":
@@ -709,9 +713,5 @@ class VoiceSession:
             await self.finish_turn(event.get("turn_id"))
         elif etype == "session.cancel":
             await self.cancel_turn(event.get("turn_id"))
-        elif (
-            etype == "playback.done"
-            and self.is_active_turn(event.get("turn_id"))
-            and self.state == VoiceState.SPEAKING
-        ):
-            await self.set_state(VoiceState.IDLE)
+        elif etype == "playback.done":
+            await self.complete_playback(event.get("turn_id"))

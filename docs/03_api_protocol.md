@@ -1,71 +1,73 @@
 # 03 -- API tích hợp và giao thức Frontend/Backend
 
-**Phiên bản:** 1.0
+**Phiên bản:** 2.0
 
 ## 1. Quy ước
 
-Tài liệu này phân biệt: - **API bên ngoài:** STT, LLM, TTS do dịch vụ AI
-cung cấp. - **Protocol nội bộ:** WebSocket do dự án Voicebot tự thiết kế
-giữa frontend và backend.
+Tài liệu này phân biệt:
+- **API bên ngoài:** STT, LLM, TTS do dịch vụ AI cung cấp.
+- **Protocol nội bộ:** HTTP `/health` và WebSocket `/ws/voice` do dự án Voicebot tự thiết kế giữa frontend và backend.
 
 Không coi các event nội bộ dưới đây là API có sẵn của VNPost.
 
-## 2. WebSocket nội bộ Frontend -- Backend
+## 2. Giao thức nội bộ Frontend -- Backend
 
-Endpoint dự kiến:
+### 2.0 HTTP Health Check
 
-``` text
-ws://localhost:8000/ws/voice
+```text
+GET http://127.0.0.1:8000/health
 ```
 
-Production phải dùng `wss://` sau khi cấu hình TLS/reverse proxy.
+Phản hồi JSON:
 
-Một WebSocket nội bộ tồn tại trong một Voice session. Dùng JSON text cho
-control/event và binary cho audio. Vì WebSocket bảo toàn thứ tự message,
-khi gửi audio TTS, backend gửi metadata JSON ngay trước binary payload
-tương ứng; frontend phải đọc hai message theo cặp.
+```json
+{
+  "status": "ok",
+  "smart_turn_ready": true
+}
+```
+
+### WebSocket `/ws/voice`
+
+Endpoint mặc định (local):
+
+```text
+ws://127.0.0.1:8000/ws/voice
+```
+
+Production phải dùng `wss://` sau khi cấu hình TLS/reverse proxy (khi chạy Docker Compose, Nginx proxy `/ws/voice` và `/health` tới container `voicebot:8000`).
+
+Một WebSocket nội bộ tồn tại trong một Voice session. Dùng JSON text cho control/event và binary cho audio. Vì WebSocket bảo toàn thứ tự message, khi gửi audio TTS, backend gửi metadata JSON ngay trước binary payload tương ứng; frontend phải đọc hai message theo cặp.
 
 ### 2.1 Client → Backend
 
-  Event              Trường chính         Ý nghĩa
-  ------------------ -------------------- ---------------------------------------------
-  `turn.start`       --                   Bắt đầu lượt nói mới (backend tự sinh `turn_id` mới)
-  `turn.interrupt`   `turn_id` tùy chọn   Ngắt lượt bot hiện tại khi phát hiện Barge-in (hủy task lượt cũ, mở lượt nghe mới và xếp pre-roll vào `turn.audio_queue`)
-  `turn.finish`      `turn_id` bắt buộc   Kết thúc lượt nói của người dùng (khớp `turn_id` hiện tại)
-  `playback.done`    `turn_id` bắt buộc   Client đã phát hết audio, chuyển bot từ `speaking` về `idle`
-  `session.cancel`   `turn_id` tùy chọn   Hủy lượt hiện tại và dừng gọi (nút Dừng nói)
+| Event | Trường chính | Ý nghĩa |
+| :--- | :--- | :--- |
+| `turn.start` | — | Bắt đầu lượt nói mới (backend tự sinh `turn_id` mới) |
+| `turn.interrupt` | `turn_id` (tùy chọn) | Ngắt lượt bot hiện tại khi phát hiện Barge-in (hủy task lượt cũ, mở lượt nghe mới và xếp pre-roll vào `turn.audio_queue`) |
+| `turn.finish` | `turn_id` (bắt buộc) | Kết thúc lượt nói của người dùng (khớp `turn_id` hiện tại) |
+| `playback.done` | `turn_id` (bắt buộc) | Client đã phát hết audio, chuyển bot từ `speaking` về `idle` |
+| `session.cancel` | `turn_id` (tùy chọn) | Hủy lượt hiện tại và dừng gọi (nút Dừng nói) |
 
 *(Lưu ý: WebSocket `/ws/voice` tự khởi tạo `VoiceSession` ngay khi `accept()` và tự động gọi `session.close()` khi đóng kết nối; không dùng `session.start`/`session.stop`.)*
 
-Binary message từ frontend là microphone PCM sau khi chuẩn hóa: -
-mono; - PCM16LE; - 16 kHz; - frame có số byte chẵn.
+Binary message từ frontend là microphone PCM sau khi chuẩn hóa:
+- Mono, `PCM16LE`, `16 kHz`.
+- Khung `100 ms` (`3200` bytes), độ dài luôn chẵn byte.
 
 ### 2.2 Backend → Client
 
-  -------------------------------------------------------------------------
-  Event                     Trường chính            Ý nghĩa
-  ------------------------- ----------------------- -----------------------
-  `voice.state`             `state`, `turn_id`      Trạng thái hiện tại
-
-  `transcript.partial`      `turn_id`, `text`       STT tạm thời, cumulative
-
-  `transcript.final`        `turn_id`, `text`       STT cuối
-
-  `assistant.text.delta`    `turn_id`, `text`       Phần text mới từ LLM
-
-  `assistant.text.done`     `turn_id`, `text`       LLM hoàn tất toàn văn
-
-  `assistant.audio.chunk`   `turn_id`, `chunk_id`,  Metadata của binary
-                            audio metadata          audio tiếp theo
-
-  `assistant.audio.done`    `turn_id`               Hoàn tất audio của lượt
-
-  `playback.stop`           `turn_id`               Dừng và xóa queue audio
-                                                    cũ (khi bị ngắt lời)
-
-  `session.error`           `code`, `message`,      Lỗi có thể hiển thị (lỗi
-                            `turn_id` (tùy chọn)    cấp lượt đính kèm `turn_id`)
-  -------------------------------------------------------------------------
+| Event | Trường chính | Ý nghĩa |
+| :--- | :--- | :--- |
+| `voice.state` | `state`, `turn_id` | Trạng thái hiện tại (`idle`, `listening`, `thinking`, `speaking`, `error`) |
+| `transcript.partial` | `turn_id`, `text` | STT tạm thời, cộng dồn (cumulative) |
+| `transcript.final` | `turn_id`, `text` | STT cuối của lượt nghe |
+| `assistant.text.delta` | `turn_id`, `text` | Phần text mới từ LLM |
+| `assistant.text.done` | `turn_id`, `text` | LLM hoàn tất toàn văn (hoặc câu nhắc ngắn từ `_speak_prompt`) |
+| `assistant.audio.chunk` | `turn_id`, `chunk_id`, audio metadata | Metadata của binary audio tiếp theo |
+| `assistant.audio.done` | `turn_id` | Hoàn tất audio của lượt |
+| `playback.stop` | `turn_id` | Dừng và xóa queue audio cũ (khi bị ngắt lời/hủy) |
+| `session.error` | `code`, `message`, `turn_id` (tùy chọn) | Lỗi có thể hiển thị (lỗi cấp lượt đính kèm `turn_id`) |
 
 ### 2.3 Ví dụ control messages
 
@@ -124,10 +126,12 @@ Event audio metadata (binary payload kế tiếp là audio chunk):
 
 ### 2.4 Ghép metadata và binary
 
-Quy tắc bắt buộc: 1. Backend gửi một JSON `assistant.audio.chunk`. 2.
-Backend gửi ngay sau đó đúng một binary message cho chunk đó. 3. Không
-xen event JSON khác giữa metadata và binary. 4. Frontend chỉ nhận binary
-khi đang chờ audio payload theo metadata. 5. Kiểm tra `turn_id`; frontend chỉ phát binary chunk khi `pendingChunkMeta && currentTurnId && pendingChunkMeta.turn_id === currentTurnId`, bỏ qua mọi event và chunk thuộc `ignoredTurnId` hoặc lệch `currentTurnId`.
+Quy tắc bắt buộc:
+1. Backend gửi một JSON `assistant.audio.chunk`.
+2. Backend gửi ngay sau đó đúng một binary message cho chunk đó.
+3. Không xen event JSON khác giữa metadata và binary (bảo vệ bằng `send_lock`).
+4. Frontend chỉ nhận binary khi đang chờ audio payload theo metadata.
+5. Kiểm tra `turn_id`: frontend chỉ phát binary chunk khi `pendingChunkMeta && currentTurnId && pendingChunkMeta.turn_id === currentTurnId`, bỏ qua mọi event và chunk thuộc `ignoredTurnId` hoặc lệch `currentTurnId`.
 
 Nếu sau này cần multiplex nhiều luồng audio, chuyển sang envelope nhị
 phân có header hoặc mã hóa payload rõ ràng. Không cần làm phức tạp ở
@@ -197,27 +201,24 @@ MVP.
 }
 ```
 
-Sau khi connect: 1. Gửi `start`. 2. Chờ `ready`. 3. Gửi binary PCM
-frames. 4. Đọc `vad` và `partial`. 5. Gửi `{"type":"finish"}` khi turn
-kết thúc. 6. Chờ `final`. 7. Đóng/giải phóng client socket.
+Sau khi connect:
+1. Gửi `start`.
+2. Chờ `ready`.
+3. Gửi binary PCM frames.
+4. Đọc `vad` và `partial`.
+5. Gửi `{"type":"finish"}` khi turn kết thúc.
+6. Chờ `final`.
+7. Đóng/giải phóng client socket.
 
 ### 3.3 STT response events
 
-  ---------------------------------------------------------------------------------
-  Type                    Ý nghĩa                           Xử lý
-  ----------------------- --------------------------------- -----------------------
-  `ready`                 Session STT sẵn sàng              Bắt đầu gửi audio
-
-  `vad`                   `speech_started`/`speech_ended`   Phục vụ phát hiện biên thoại
-                                                            và kích hoạt Smart Turn
-
-  `partial`               Text cumulative                   Thay thế transcript tạm
-
-  `final`                 Text hoàn chỉnh                   Commit user message và
-                                                            gọi LLM
-
-  `error`                 Lỗi API                           Map sang lỗi nội bộ
-  ---------------------------------------------------------------------------------
+| Type | Ý nghĩa | Xử lý |
+| :--- | :--- | :--- |
+| `ready` | Session STT sẵn sàng | Bật `_forward_stt()`, `_watch_no_speech_timeout()` và bắt đầu gửi audio từ `audio_queue` |
+| `vad` | `speech_started` / `speech_ended` | Phát hiện biên thoại và kích hoạt Smart Turn |
+| `partial` | Text cộng dồn (cumulative) | Thay thế transcript tạm trên giao diện |
+| `final` | Text hoàn chỉnh | Lọc rỗng / `is_filler` rồi gọi LLM (chỉ commit cặp `user` + `assistant` vào `history` khi LLM hoàn tất) |
+| `error` | Lỗi API | Map sang `STTError` / `session.error` nội bộ |
 
 ### 3.4 Giới hạn và lỗi
 

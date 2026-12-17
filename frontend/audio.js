@@ -212,7 +212,11 @@ registerProcessor("mic-processor", MicProcessor);
             return Math.sqrt(sq / samples.length);
         }
 
-        async function processFrame(samples, refRms, { aecActive = true, isPlaying = false } = {}) {
+        async function processFrame(
+            samples,
+            refRms,
+            { aecActive = true, isPlaying = false, detectBargeIn = true } = {},
+        ) {
             if (!session || !samples || samples.length !== VAD_FRAME_SAMPLES) {
                 return { triggered: false, prob: 0 };
             }
@@ -228,6 +232,14 @@ registerProcessor("mic-processor", MicProcessor);
             const results = await session.run({ input: inputTensor, state: stateTensor, sr: srTensor });
             const prob = Number(results.output.data[0]);
             stateTensor = results.stateN;
+
+            // Vẫn giữ nóng LSTM state liên tục; chỉ đếm kích hoạt Barge-in khi được phép ngắt
+            if (!detectBargeIn) {
+                onsetFrames = 0;
+                onsetMisses = 0;
+                cooldownFrames = 0;
+                return { triggered: false, prob };
+            }
 
             if (cooldownFrames > 0) {
                 cooldownFrames--;
@@ -247,6 +259,7 @@ registerProcessor("mic-processor", MicProcessor);
             const requiredFrames = aecActive ? CONFIRM_AEC : CONFIRM_NO_AEC;
 
             if (prob < probThresh || micRms < rmsThresh) {
+                // Cho phép rớt tối đa 1 khung lẻ ở giữa khi đã khớp >= 2 khung liên tiếp
                 const maxMisses = onsetFrames >= 2 ? 1 : 0;
                 if (onsetMisses < maxMisses) {
                     onsetMisses++;
@@ -284,7 +297,13 @@ registerProcessor("mic-processor", MicProcessor);
     // =========================================================================
     // Quản lý Web Audio, AEC Loopback, Pre-roll & Phát PCM
     // =========================================================================
-    function createVoiceAudio({ onPcm, onBargeIn, onPlaybackChange, log = () => { } }) {
+    function createVoiceAudio({
+        onPcm,
+        onBargeIn,
+        canBargeIn = () => true,
+        onPlaybackChange,
+        log = () => { },
+    }) {
         let audioCtx = null;
         let micStream = null;
         let micSource = null;
@@ -307,7 +326,7 @@ registerProcessor("mic-processor", MicProcessor);
         const preRollRing = new Int16Array(PRE_ROLL_SAMPLES);
         let ringWrite = 0;
         let ringCount = 0;
-        const streamBuf = new Int16Array(STREAM_CHUNK_SAMPLES + 1024);
+        const streamBuf = new Int16Array(STREAM_CHUNK_SAMPLES);
         let streamFill = 0;
 
         const sileroVad = createSileroVad({ log });
@@ -396,10 +415,9 @@ registerProcessor("mic-processor", MicProcessor);
                     if (ringCount < PRE_ROLL_SAMPLES) ringCount++;
                 }
                 streamBuf[streamFill++] = i16;
-                if (streamFill >= STREAM_CHUNK_SAMPLES) {
+                if (streamFill === STREAM_CHUNK_SAMPLES) {
                     const pcm = encodeInt16Buffer(streamBuf, STREAM_CHUNK_SAMPLES);
-                    streamBuf.copyWithin(0, STREAM_CHUNK_SAMPLES, streamFill);
-                    streamFill -= STREAM_CHUNK_SAMPLES;
+                    streamFill = 0;
                     onPcm(pcm, false);
                 }
             }
@@ -415,9 +433,10 @@ registerProcessor("mic-processor", MicProcessor);
                     const res = await sileroVad.processFrame(samples, refRms, {
                         aecActive: effectiveAec,
                         isPlaying: playingSources.size > 0,
+                        detectBargeIn: canBargeIn(),
                     });
                     if (gen !== vadGeneration) break;
-                    if (res.triggered) {
+                    if (res.triggered && canBargeIn()) {
                         const preRollPcm = extractPreRollPcm();
                         if (onBargeIn(preRollPcm, res.metrics)) {
                             streamFill = 0;
@@ -429,7 +448,7 @@ registerProcessor("mic-processor", MicProcessor);
                 console.warn("Lỗi suy luận Silero VAD:", err);
             } finally {
                 vadRunning = false;
-                if (vadQueue.length > 0 && gen === vadGeneration) drainVadQueue();
+                if (vadQueue.length > 0) drainVadQueue();
             }
         }
 
@@ -528,8 +547,7 @@ registerProcessor("mic-processor", MicProcessor);
             if (processorNode) {
                 postWorklet({ type: "stop" });
                 if (ttsGain) {
-                    try { ttsGain.disconnect(processorNode, 0, 1); }
-                    catch (_) { try { ttsGain.disconnect(processorNode); } catch (__) { } }
+                    try { ttsGain.disconnect(processorNode, 0, 1); } catch (_) { }
                 }
                 if (processorNode.port) processorNode.port.onmessage = null;
                 try { processorNode.disconnect(); } catch (_) { }

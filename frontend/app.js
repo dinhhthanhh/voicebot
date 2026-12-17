@@ -20,7 +20,8 @@
         "MODEL_INFERENCE_FAILED",
         "STT_TIMEOUT",
         "STT_CONNECT_FAILED",
-        "STT_SEND_ERROR",
+        "STT_START_FAILED",
+        "STT_RECV_ERROR",
         "STT_FORWARD_ERROR",
         "STT_ERROR",
         "CONNECTION_CLOSED",
@@ -29,10 +30,9 @@
         "LLM_STREAM_ERROR",
         "TTS_TIMEOUT",
         "TTS_CONNECTION_ERROR",
-        "TTS_EMPTY_AUDIO",
-        "TTS_INVALID_AUDIO",
         "TTS_STREAM_ERROR",
     ]);
+    const isRetryableError = (code) => Boolean(code && (RETRYABLE_ERROR_CODES.has(code) || /^HTTP_(429|5\d\d)$/.test(code)));
 
     // Trạng thái WebSocket, lượt thoại & Barge-in
     let ws = null;
@@ -70,14 +70,21 @@
     const setErr = (msg) => { errEl.textContent = msg || ""; };
     const isWsOpen = () => Boolean(ws && ws.readyState === WebSocket.OPEN);
 
+    const canBargeIn = () => callActive
+        && isWsOpen()
+        && !waitingForListening
+        && (serverState === "thinking" || serverState === "speaking" || audio.isPlaying() || Boolean(autoListenTimer));
+
     const audio = window.createVoiceAudio({
         log,
+        canBargeIn,
         onPlaybackChange: () => {
             if (awaitingPlaybackEnd && !audio.isPlaying()) queueNextTurn(true);
             refreshState();
         },
         onBargeIn: (preRollPcm, metrics) => handleBargeIn(preRollPcm, metrics),
         onPcm: (pcm, expectingFlush) => {
+            // Cho phép gửi khi đang `listening`, hoặc đang nối đuôi pre-roll lúc Barge-in (`recording && waitingForListening`)
             const canSend = expectingFlush
                 || (callActive && recording && (waitingForListening || (serverState === "listening" && !audio.isPlaying())));
             if (isWsOpen() && canSend) ws.send(pcm);
@@ -226,7 +233,7 @@
                 ignoredTurnId = null;
                 const code = m.code ? `[${m.code}] ` : "";
                 const baseMsg = m.message || "Lỗi xử lý phiên.";
-                const hint = m.code && RETRYABLE_ERROR_CODES.has(m.code)
+                const hint = isRetryableError(m.code)
                     ? " Bấm Bắt đầu nói để thử lại."
                     : (m.code ? " Vui lòng bấm Hội thoại mới." : "");
                 setErr(`${code}${baseMsg}${hint}`);
@@ -265,11 +272,7 @@
     }
 
     function handleBargeIn(preRollPcm, metrics) {
-        const canInterrupt = callActive
-            && isWsOpen()
-            && !waitingForListening
-            && (serverState === "thinking" || serverState === "speaking" || audio.isPlaying() || Boolean(autoListenTimer));
-        if (!canInterrupt) return false;
+        if (!canBargeIn()) return false;
 
         const targetTurnId = currentTurnId;
         audio.cancelFlush();

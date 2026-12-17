@@ -68,9 +68,7 @@ h3 {
     color: #0066cc;
 }
 
-
-
-/* Buttons Controls (Màu nguyên bản từ index.html cũ) */
+/* Buttons Controls */
 .buttons-row {
     display: flex;
     flex-wrap: wrap;

@@ -27,12 +27,12 @@ sequenceDiagram
     participant TTS as Zero-TTS (Stream)
 
     U->>FE: Bấm "Bắt đầu nói" (hoặc tự nghe tiếp lượt sau)
-    FE->>FE: audio.ensureReady() -> WebRTC AEC loopback + lọc HP/LP + MicProcessor
+    FE->>FE: audio.ensureReady() -> WebRTC AEC loopback + Silero VAD v5 + lọc HP/LP + MicProcessor
     FE->>GW: Đặt ignoredTurnId, waitingForListening=true -> {"type": "turn.start"}
     GW->>VC: start_turn() -> _open_listening_turn()
     VC-->>FE: voice.state (state="listening", turn_id) ngay (waitingForListening=false)
     VC->>STT: _run_stt_turn(turn) -> STTClient.connect() + start JSON (PCM mới xếp vào turn.audio_queue)
-    STT-->>VC: ready -> turn.stt_ready=True, bật _forward_stt() & xả tuần tự turn.audio_queue
+    STT-->>VC: ready -> turn.stt_ready=True, bật _forward_stt(), _watch_no_speech_timeout() & xả audio_queue
 
     loop Mỗi 100 ms khi đang nói (recording = true)
         U->>FE: Giọng nói liên tục
@@ -88,29 +88,29 @@ Micro chạy **một chế độ liên tục duy nhất** trong suốt cuộc g�
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant WP as MicProcessor + Silero VAD
-    participant FE as app.js + audio.js
+    participant AUD as audio.js (MicProcessor + Silero VAD v5)
+    participant APP as app.js (UI + WS)
     participant GW as main.py (WS Loop)
     participant VC as voice.py (VoiceSession)
     participant STT as Qwen3-ASR (Lượt mới)
 
-    Note over WP,VC: Bot đang ở thinking, speaking hoặc chờ 600 ms giữa 2 lượt (turn_1)
-    U->>WP: Bắt đầu nói đè lên giọng bot
-    WP->>WP: Silero VAD v5 ONNX (khung 32 ms + 64 mẫu context) & cổng chống vọng (ttsRefEnv)
-    WP->>FE: Xác nhận 3-4 khung liên tiếp (96-128 ms) -> trích preRollPcm 416 ms từ ring buffer
+    Note over AUD,VC: Bot đang ở thinking, speaking hoặc chờ 600 ms giữa 2 lượt (turn_1)
+    U->>AUD: Bắt đầu nói đè lên giọng bot
+    AUD->>AUD: MicProcessor (32 ms, 512 mẫu + refRms) -> Silero VAD v5 & cổng chống vọng (ttsRefEnv)
+    AUD->>APP: canBargeIn()=true & xác nhận 3-4 khung (96-128 ms) -> onBargeIn(preRollPcm 416 ms)
 
-    FE->>FE: 1. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
-    FE->>FE: 2. stopPlayback() (pendingChunkMeta=null, ttsGain=0, mute audioEl, stop mọi source) & cập nhật UI
-    FE->>GW: 3. Gửi turn.interrupt (turn_1) + nối đuôi ngay preRollPcm (chia khung 3200 B)
+    APP->>APP: 1. Đặt ignoredTurnId=turn_1, currentTurnId=null, waitingForListening=true, recording=true
+    APP->>AUD: 2. stopPlayback() (ttsGain=0, mute audioEl, stop mọi source) & reset streamFill=0
+    APP->>GW: 3. Gửi turn.interrupt (turn_1) + nối đuôi ngay preRollPcm (chia khung 3200 B)
 
     GW->>VC: Đọc tuần tự gói 1 -> interrupt_turn("turn_1") -> _open_listening_turn(emit_stop_playback=True)
     VC->>VC: Tạo turn_2 (audio_queue), hủy active_tasks của turn_1 (aclose LLM/TTS, giữ WS & history)
-    VC-->>FE: playback.stop (turn_1, FE lọc bỏ) + voice.state("listening", turn_2)
-    FE->>FE: Nhận turn_2 -> currentTurnId=turn_2, waitingForListening=false, ignoredTurnId=null
+    VC-->>APP: playback.stop (turn_1, APP lọc bỏ) + voice.state("listening", turn_2)
+    APP->>APP: Nhận turn_2 -> currentTurnId=turn_2, waitingForListening=false, ignoredTurnId=null
     VC->>STT: Spawn _run_stt_turn(turn_2) -> STTClient.connect() bất đồng bộ
 
     loop Trong lúc STT đang bắt tay (đọc tiếp các gói PCM trên WS)
-        FE->>GW: Tiếp tục stream Binary PCM mới (onPcm khi recording && waitingForListening/listening)
+        APP->>GW: Tiếp tục stream Binary PCM mới (onPcm khi recording && waitingForListening/listening)
         GW->>VC: handle_audio_frame(pcm) (khung pre-roll 416 ms + PCM mới)
         VC->>VC: turn_2.buffer_audio(pcm) (Smart Turn) + turn_2.audio_queue.put_nowait(pcm)
     end
@@ -125,7 +125,7 @@ sequenceDiagram
 
 1. **Lọc phần cứng & AEC loopback:** `getUserMedia` bật `echoCancellation: true`, `noiseSuppression: true`, tắt `autoGainControl`, qua bộ lọc highpass 85 Hz + Butterworth lowpass bậc 4 (7.2 kHz), phát TTS qua WebRTC `RTCPeerConnection` loopback để kích hoạt AEC3 trên Chromium (có fallback an toàn sang `audioCtx.destination` nếu loopback lỗi).
 2. **Tham chiếu TTS trực tiếp (Input 1 của `MicProcessor`):** Đo RMS năng lượng TTS thực tế đang phát với hold **256 ms** (`REF_HOLD_FRAMES = 8` khung 32 ms) và cửa sổ bảo vệ hội tụ AEC **160 ms** (`AEC_GUARD_FRAMES = 5`) khi bot mới cất tiếng; hệ số chống dội âm tự động siết chặt hơn nếu AEC không hoạt động.
-3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Tích hợp trực tiếp trong `frontend/audio.js` (tự nạp `vendor/silero_vad.onnx` và `onnxruntime-web` WASM ngay trong `frontend/vendor/`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục; chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC.
+3. **Model Silero VAD v5 ONNX (WASM) chạy liên tục 1 mode:** Tích hợp trực tiếp trong `frontend/audio.js` (tự nạp `vendor/silero_vad.onnx` và `onnxruntime-web` WASM ngay trong `frontend/vendor/`) với khung `512` mẫu (`32 ms`) + `64` mẫu ngữ cảnh và trạng thái ẩn LSTM liên tục. Khi `canBargeIn()` đúng (bot đang `thinking`/`speaking`, loa đang phát hoặc trong khoảng chờ 600 ms), hệ thống chỉ kích hoạt Barge-in khi đồng thời vượt cổng chống vọng loa (`micRms >= rmsThresh`) **và** xác suất giọng người `prob >= 0.50` (im lặng) / `0.60` (bot đang phát) trong **3 khung (96 ms)** có AEC hoặc **4 khung (128 ms)** không AEC, kèm thời gian nghỉ chống bắn trùng **256 ms** (`TRIGGER_COOLDOWN_FRAMES = 8`). Khi đang `listening`, model vẫn chạy để giữ nóng LSTM state nhưng không kích hoạt hay sao chép pre-roll.
 
 ---
 
@@ -154,7 +154,7 @@ Chỉ chạy trong pha `listening` để quyết định khi nào người dùng
 
 | Thao tác                                                                   | Event gửi backend                | Hành vi                                                                                                                                              |
 | :-------------------------------------------------------------------------- | :-------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Barge-in tự động** (nói đè khi bot `thinking`/`speaking`) | `turn.interrupt` + pre-roll PCM | Cắt loa ngay, hủy `active_tasks` của lượt cũ, giữ WebSocket & lịch sử cũ, mở `TurnState` mới với `audio_queue` nhận ngay pre-roll |
+| **Barge-in tự động** (nói đè khi bot `thinking`/`speaking` hoặc chờ 600 ms) | `turn.interrupt` + pre-roll PCM | Cắt loa ngay, hủy `active_tasks` của lượt cũ, giữ WebSocket & lịch sử cũ, mở `TurnState` mới với `audio_queue` nhận ngay pre-roll |
 | **Gửi** (`btnFinish` khi đang `listening`)                      | Flush worklet → `turn.finish`  | Chốt lượt nghe thủ công, chuyển `thinking` ngay                                                                                               |
 | **Dừng nói** (`btnStop`)                                          | `session.cancel`                | Cắt loa, nhả micro (`stop` worklet), hủy toàn bộ `active_tasks`, đóng STT và đưa phiên về `IDLE`                                    |
 | **Hội thoại mới** (`btnReset`)                                   | Đóng WebSocket cũ & mở mới   | Dọn toàn bộ `VoiceSession` cũ (`session.close()` xóa sạch `history`), khởi tạo phiên trống mới                                       |

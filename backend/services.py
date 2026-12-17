@@ -300,7 +300,7 @@ class STTClient:
                 except websockets.ConnectionClosed:
                     self.is_active = False
 
-            if not self.final_text and not self._has_final:
+            if not self._has_final:
                 self._raise_if_error("STT_ERROR", "Lỗi nhận dạng.")
                 if timed_out:
                     raise STTError(

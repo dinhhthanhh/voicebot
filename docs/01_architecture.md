@@ -14,7 +14,7 @@ Xây dựng hệ thống Voicebot tiếng Việt thời gian thực độ trễ 
 
 ```mermaid
 flowchart TB
-    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js / vendor/"]
+    FE["Frontend (tĩnh, chạy độc lập)\nindex.html / style.css / audio.js / app.js\nWebRTC AEC + AudioWorklet + Silero VAD v5 ONNX (vendor/)"]
     GW["backend/main.py\nFastAPI + WebSocket Gateway (/health, /ws/voice)"]
     ORCH["backend/voice.py\nVoiceSession, State Machine & Turn/Barge-in Orchestrator"]
     NLP["backend/text_processing.py\nFiller Filter, Markdown Cleaner, TTS Normalizer & TTSStreamer"]
@@ -64,7 +64,7 @@ flowchart TD
     FinishTurn --> FT1["Kiểm tra is_active_turn(turn_id),\nstate == LISTENING và not turn.finishing"]
     FT1 --> FT2["Đặt turn.finishing=True, cancel_watchers()\nset_state(THINKING) -> audio_queue.put_nowait(None)"]
 
-    Switch -- "playback.done" --> PlaybackDone["is_active_turn(turn_id) & state == SPEAKING"]
+    Switch -- "playback.done" --> PlaybackDone["complete_playback(turn_id)\nis_active_turn & state == SPEAKING"]
     PlaybackDone --> SetIdle["set_state(IDLE)"]
 
     Switch -- "session.cancel" --> Cancel["cancel_turn(turn_id)"]
@@ -77,14 +77,16 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Micro["MicProcessor (AudioWorklet trong audio.js)"] -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
+    Micro["MicProcessor (AudioWorklet 32 ms / 512 mẫu @ 16 kHz)"] --> AudioJS["audio.js\nPre-roll 416 ms + Silero VAD v5 + gom 100 ms PCM16LE"]
+    AudioJS -- "onPcm (3200 B khi recording)" --> AppJS["app.js (WebSocket)"]
+    AppJS -- "Binary PCM16LE 16 kHz" --> WS["_handle_ws_message (main.py)"]
     WS -- "message['bytes']" --> AudioFrame["handle_audio_frame(pcm_data) (voice.py)"]
 
     AudioFrame --> Check{"State == LISTENING,\nnot finishing & >= 2 bytes?"}
     Check -- "Không" --> Drop["Bỏ qua"]
-    Check -- "Đúng (căn chẵn 2 byte)" --> BufST["1. turn.buffer_audio(pcm)\n(đệm vòng tối đa ~8s cho Smart Turn)"]
+    Check -- "Đúng (căn chẵn 2 byte)" --> BufST["1. turn.buffer_audio(pcm)\n(đệm vòng ~8s nếu Smart Turn ready)"]
 
-    BufST --> QueuePCM["2. turn.audio_queue.put_nowait(pcm)\n(FIFO tối đa MAX_AUDIO_QUEUE_FRAMES = 300;\n_run_stt_turn đọc tuần tự -> stt.send_audio)"]
+    BufST --> QueuePCM["2. turn.audio_queue.put_nowait(pcm)\n(FIFO tối đa MAX_AUDIO_QUEUE_FRAMES = 300,\n_run_stt_turn đọc tuần tự -> stt.send_audio)"]
 
     QueuePCM --> Timeout{"3. turn.stt_ready và\nis_silence_timeout()?"}
     Timeout -- "Không có speech >= 12s" --> CancelIdle["cancel_turn() -> IDLE"]
@@ -102,7 +104,7 @@ flowchart TD
     Forward --> EventType{"type?"}
     EventType -- "partial" --> Partial["Cập nhật last_partial_text\nhủy no_speech_task -> emit transcript.partial"]
     EventType -- "vad: speech_started" --> VadStart["is_vad_speaking=True, has_speech=True\nhủy no_speech_task & smart_turn_task"]
-    EventType -- "vad: speech_ended" --> VadEnd["is_vad_speaking=False\nspawn _run_smart_turn()"]
+    EventType -- "vad: speech_ended" --> VadEnd["is_vad_speaking=False\nspawn _run_smart_turn() nếu Smart Turn ready"]
     VadEnd --> STLoop["Kiểm tra theo lịch 0.3s, +0.7s, +1.0s\nsmart_turn_detector.predict(turn.get_audio())"]
     STLoop -- "prob >= 0.70" --> FinishST["finish_turn()"]
     STLoop -- "prob < 0.70" --> KeepListening["Tiếp tục nghe / chờ fallback"]
@@ -135,7 +137,7 @@ flowchart TD
 - **Không chịu trách nhiệm:** Không serve static frontend hay model của frontend, không gọi trực tiếp STT/LLM/TTS, không giữ state hay lịch sử hội thoại.
 
 ### 3.2 `backend/voice.py` -- Voice Session & Turn Orchestrator
-- **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối luồng tuyến tính trên một hàng đợi `TurnState.audio_queue` duy nhất (`_run_stt_turn` → Smart Turn → `_finish_stt` → `_respond` → LLM/TTS), xử lý Barge-in (`interrupt_turn`) giữ trọn FIFO pre-roll 400 ms, quản lý toàn bộ tác vụ nền qua tập `active_tasks` duy nhất, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
+- **Chịu trách nhiệm:** Quản lý vòng đời `VoiceSession` và State Machine (`idle`, `listening`, `thinking`, `speaking`, `error`), duy trì `current_turn` và `history` trong RAM, điều phối luồng tuyến tính trên một hàng đợi `TurnState.audio_queue` duy nhất (`_run_stt_turn` → Smart Turn → `_finish_stt` → `_respond` → LLM/TTS), xử lý Barge-in (`interrupt_turn`) giữ trọn FIFO pre-roll 416 ms, quản lý toàn bộ tác vụ nền qua tập `active_tasks` duy nhất, và bảo vệ thứ tự gửi cặp metadata/binary bằng `send_lock`.
 - **Không chịu trách nhiệm:** Không tự xử lý chi tiết HTTP/WebSocket transport của provider bên ngoài, không xử lý audio/UI trình duyệt.
 
 ### 3.3 `backend/services.py` -- Service Adapters
@@ -213,7 +215,7 @@ Các trạng thái công khai của `VoiceState`:
 - `listening`: đang thu âm, xếp PCM vào `turn.audio_queue` (kể cả trong lúc chờ STT bắt tay) và gửi tuần tự sang STT qua `_run_stt_turn`.
 - `thinking`: đã chốt lượt nghe, đang chờ `stt.finish()` và sinh câu trả lời từ LLM.
 - `speaking`: đang stream và phát audio TTS.
-- `error`: gặp lỗi cần hiển thị (khóa trạng thái cho đến khi `start_turn` / `cancel_turn` với `force=True`).
+- `error`: gặp lỗi cần hiển thị (khóa trạng thái; `cancel_turn()` bỏ qua khi đang `error`, chỉ thoát khi gọi `start_turn()` với `force=True` hoặc mở kết nối WebSocket mới qua nút *Hội thoại mới*).
 
 Backend là nguồn chân lý duy nhất cho `VoiceState`; frontend cập nhật UI theo sự kiện `voice.state` (chỉ cắt loa cục bộ tức thì khi phát hiện Barge-in rồi chờ backend xác nhận `turn_id` mới ở trạng thái `listening`).
 
