@@ -142,16 +142,20 @@ def test_config_validation_bounds_and_split_tts_guard():
         {"tts_max_sentences": 0},
         {"tts_max_chars": 0},
         {"stt_sample_rate": 8000},
+        {"stt_sample_rate": 48000},
         {"smart_turn_threshold": 1.5},
         {"smart_turn_threshold": -0.1},
         {"smart_turn_max_workers": 0},
         {"turn_no_speech_timeout_seconds": 0},
+        {"thinking_ack_delay_seconds": -0.1},
     ):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **bad_kwargs)
 
     with pytest.raises(ValueError, match="limit"):
         split_tts("Xin chào", limit=0)
+    with pytest.raises(ValueError, match="limit"):
+        split_tts("Xin chào", limit=-1)
 
 
 # =============================================================================
@@ -1050,7 +1054,7 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     ]
     await session.close()
 
-    # Case 2: LLM phản hồi nhanh (< 0.5s) -> KHÔNG phát câu đệm
+    # Case 2: LLM phản hồi nhanh (< 0.5s) -> KHÔNG phát câu đệm và TaskGroup thoát ngay (< 0.2s)
     fast_cfg = Settings(_env_file=None, thinking_ack_delay_seconds=0.5)
     monkeypatch.setattr(voice, "settings", fast_cfg)
     stt_2 = _FakeSTTClient(final_text="Xin chào")
@@ -1069,11 +1073,55 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     assert turn_2 is not None
     await _wait_until(lambda: turn_2.stt_ready is True)
     await session2.handle_event({"type": "turn.finish", "turn_id": turn_2.turn_id})
-    await _wait_until(lambda: any(e["type"] == "assistant.audio.done" for e in events2))
+    await _wait_until(lambda: turn_2.stt_task is None, timeout=0.25)
+    assert any(e["type"] == "assistant.audio.done" for e in events2)
     assert len(tts_calls) == 1
     await session2.close()
 
-    # Case 3: Barge-in khi đang chờ LLM chậm và ack đã bắt đầu phát -> hủy sạch LLM & không ghi history
+    # Case 3: LLM lỗi nhanh (< 0.5s) & chế độ tắt ack (delay=0.0) -> KHÔNG phát ack thừa
+    stt_err = _FakeSTTClient(final_text="Kiểm tra giúp")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_err))
+    )
+    tts_calls.clear()
+
+    async def failing_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        raise services.LLMError("Lỗi upstream", code="LLM_STREAM_ERROR")
+        if False:
+            yield ""
+
+    monkeypatch.setattr(services, "llm_stream", failing_llm)
+    session_err, events_err, _chunks_err = _make_session("sess_ack_err")
+    await session_err.handle_event({"type": "turn.start"})
+    turn_err = session_err.current_turn
+    assert turn_err is not None
+    await _wait_until(lambda: turn_err.stt_ready is True)
+    await session_err.handle_event({"type": "turn.finish", "turn_id": turn_err.turn_id})
+    await _wait_until(lambda: turn_err.stt_task is None, timeout=0.25)
+    assert session_err.state == VoiceState.ERROR
+    assert tts_calls == []
+    assert any(e["type"] == "session.error" and e["code"] == "LLM_STREAM_ERROR" for e in events_err)
+    await session_err.close()
+
+    off_cfg = Settings(_env_file=None, thinking_ack_delay_seconds=0.0)
+    monkeypatch.setattr(voice, "settings", off_cfg)
+    stt_off = _FakeSTTClient(final_text="Chờ chậm nhưng tắt ack")
+    monkeypatch.setattr(
+        services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, stt_off))
+    )
+    monkeypatch.setattr(services, "llm_stream", slow_llm)
+    tts_calls.clear()
+    session_off, _events_off, _chunks_off = _make_session("sess_ack_off")
+    await session_off.handle_event({"type": "turn.start"})
+    turn_off = session_off.current_turn
+    assert turn_off is not None
+    await _wait_until(lambda: turn_off.stt_ready is True)
+    await session_off.handle_event({"type": "turn.finish", "turn_id": turn_off.turn_id})
+    await _wait_until(lambda: turn_off.stt_task is None, timeout=0.5)
+    assert len(tts_calls) == 1
+    await session_off.close()
+
+    # Case 4: Barge-in khi đang chờ LLM chậm và ack TTS đang phát dở -> hủy sạch cả LLM lẫn TTS & không ghi history
     monkeypatch.setattr(voice, "settings", slow_cfg)
     stt_3a = _FakeSTTClient(final_text="Tra cứu hộ tôi")
     stt_3b = _FakeSTTClient()
@@ -1082,6 +1130,7 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
         services.STTClient, "connect", staticmethod(lambda *_a: asyncio.sleep(0, next(stts)))
     )
     llm_closed = False
+    tts_closed = False
 
     async def stalled_llm(_messages: list[dict[str, str]]) -> AsyncIterator[str]:
         nonlocal llm_closed
@@ -1091,8 +1140,18 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
         finally:
             llm_closed = True
 
+    async def streaming_ack_tts(text: str) -> AsyncIterator[tuple[bytes, int]]:
+        nonlocal tts_closed
+        tts_calls.append(text)
+        try:
+            yield b"\x01\x02" * 16, 48000
+            await asyncio.sleep(10.0)
+        finally:
+            tts_closed = True
+
     monkeypatch.setattr(services, "llm_stream", stalled_llm)
-    session3, _events3, _chunks3 = _make_session("sess_ack_bargein")
+    monkeypatch.setattr(services, "tts_stream", streaming_ack_tts)
+    session3, events3, _chunks3 = _make_session("sess_ack_bargein")
     await session3.handle_event({"type": "turn.start"})
     turn_3 = session3.current_turn
     assert turn_3 is not None
@@ -1100,9 +1159,12 @@ async def test_thinking_ack_fires_only_on_slow_llm_and_excludes_history(
     await session3.handle_event({"type": "turn.finish", "turn_id": turn_3.turn_id})
     await _wait_until(lambda: session3.state == VoiceState.SPEAKING)
 
+    events3.clear()
     await session3.handle_event({"type": "turn.interrupt", "turn_id": turn_3.turn_id})
     assert llm_closed is True
+    assert tts_closed is True
     assert session3.history == []
     assert session3.state == VoiceState.LISTENING
+    assert events3[0]["type"] == "playback.stop" and events3[0]["turn_id"] == turn_3.turn_id
     assert session3.current_turn is not None and session3.current_turn.turn_id != turn_3.turn_id
     await session3.close()
