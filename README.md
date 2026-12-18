@@ -253,4 +253,4 @@ Hoặc khởi chạy trọn bộ **Backend + Frontend** bằng Docker Compose:
 docker compose up --build
 ```
 
-Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (tự động kết nối tới `ws://127.0.0.1:8000/ws/voice`, hoặc `ws://localhost:8000/ws/voice` khi mở bằng `localhost`).
+Truy cập giao diện Web trên trình duyệt: **[http://127.0.0.1:3000](http://127.0.0.1:3000)** (khi chạy local HTTP ở cổng khác `8000`, frontend tự kết nối tới `ws://<hostname>:8000/ws/voice`; trên production sẽ tự suy ra `wss://<location.host>/ws/voice` theo HTTPS hoặc `ws://<location.host>/ws/voice`, và hỗ trợ ghi đè qua `window.VOICEBOT_WS_URL`).

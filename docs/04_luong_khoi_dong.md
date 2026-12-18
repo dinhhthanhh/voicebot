@@ -4,7 +4,7 @@ Tài liệu này giúp bạn lần theo toàn bộ đường đi của mã ngu�
 
 > **Cách dùng tài liệu khi đọc mã**
 >
-> - Trong VS Code, nhấn `Ctrl+P`, gõ tên file kèm số dòng (ví dụ `frontend/app.js:402`) để nhảy thẳng tới vị trí cần xem, hoặc bấm trực tiếp các liên kết trong bài.
+> - Trong VS Code, nhấn `Ctrl+P`, gõ tên file kèm số dòng (ví dụ `frontend/app.js:411`) để nhảy thẳng tới vị trí cần xem, hoặc bấm trực tiếp các liên kết trong bài.
 > - Khi thấy `ws.send(...)` ở một đầu, hãy nhìn sang hàm nhận ở đầu kia (`websocket.receive()` ở backend hoặc `onMessage()` ở trình duyệt).
 > - Khi thấy `_spawn_task(...)` hoặc `asyncio.TaskGroup`, công việc đó chạy **song song ở nền**, không chặn hàm hiện tại.
 
@@ -118,10 +118,10 @@ Khi Uvicorn chạy `backend.main:app`, Python đi qua **3 giai đoạn** rõ r�
    > **Vì sao chưa mở micro ở đây?** Trình duyệt chặn tự động mở `AudioContext` và xin quyền micro khi người dùng chưa bấm nút. Mọi việc mở âm thanh được hoãn tới bước bấm **Bắt đầu nói**.
    >
 3. **[Trình duyệt] Mở kết nối WebSocket tới Backend:**
-   Dòng cuối [app.js:402](../frontend/app.js#L402) gọi [`connect()`](../frontend/app.js#L123-L170) *(lưu ý phân biệt: dòng 123 là nơi định nghĩa hàm, dòng 402 mới là nơi gọi hàm)*.
+   Dòng cuối [app.js:411](../frontend/app.js#L411) gọi [`connect()`](../frontend/app.js#L132-L179) *(lưu ý phân biệt: dòng 132 là nơi định nghĩa hàm, dòng 411 mới là nơi gọi hàm)*.
 
-   - `connect()` gọi [`resolveWsUrl()`](../frontend/app.js#L104-L107) để ghép địa chỉ WebSocket cục bộ: nếu đang mở qua `localhost` thì kết nối `ws://localhost:8000/ws/voice`, còn lại dùng `ws://127.0.0.1:8000/ws/voice`.
-   - Tạo `ws = new WebSocket(url)` với `ws.binaryType = "arraybuffer"` ([app.js:145–146](../frontend/app.js#L145-L146)) và gắn hàm nhận [`ws.onmessage = onMessage`](../frontend/app.js#L169).
+   - `connect()` gọi [`resolveWsUrl()`](../frontend/app.js#L104-L116) để suy ra địa chỉ WebSocket: ưu tiên `window.VOICEBOT_WS_URL` nếu có; trên HTTPS dùng `wss://${location.host}/ws/voice` (và trên HTTP không phải loopback dùng `ws://${location.host}/ws/voice`); riêng lúc chạy local HTTP trên `localhost`/`127.0.0.1`/`[::1]` ở cổng khác `8000` (như `:3000`) thì tự trỏ về `ws://${hostName}:8000/ws/voice`.
+   - Tạo `ws = new WebSocket(url)` với `ws.binaryType = "arraybuffer"` ([app.js:154–155](../frontend/app.js#L154-L155)) và gắn hàm nhận [`ws.onmessage = onMessage`](../frontend/app.js#L178).
 4. **[Backend] Chấp nhận kết nối và tạo `VoiceSession`:**
    FastAPI gọi [`websocket_voice_endpoint()` ở main.py:69–97](../backend/main.py#L69-L97):
 
@@ -129,7 +129,7 @@ Khi Uvicorn chạy `backend.main:app`, Python đi qua **3 giai đoạn** rõ r�
    - Tạo 2 hàm gửi `send_json` và `send_binary` rồi khởi tạo [`VoiceSession`](../backend/voice.py#L145-L160) với `session_id` ngẫu nhiên (`session_xxxxxxxx`), `state = VoiceState.IDLE`, `history = []`, `current_turn = None` (dòng 79–83).
    - Đi vào vòng lặp chờ tin nhắn ([main.py:86–90](../backend/main.py#L86-L90)): `while not session.closed: message = await websocket.receive()`.
 5. **[Trình duyệt] Xác nhận kết nối thành công:**
-   [`ws.onopen`](../frontend/app.js#L152-L158) chạy, hiện nhãn **Đã kết nối** và gọi `refreshState()` để hiện trạng thái **Rảnh**. Phiên đã sẵn sàng!
+   [`ws.onopen`](../frontend/app.js#L161-L167) chạy, hiện nhãn **Đã kết nối** và gọi `refreshState()` để hiện trạng thái **Rảnh**. Phiên đã sẵn sàng!
 
 ---
 
@@ -141,7 +141,7 @@ Bước này gồm **2 pha nối tiếp nhau**: chuẩn bị hệ thống âm th
 
 ### Pha 3A — Trình duyệt chuẩn bị đường ống âm thanh (`audio.ensureReady()`)
 
-[`btnTalk.onclick`](../frontend/app.js#L356-L375) kiểm tra WebSocket đang mở, khóa tạm nút bấm, rồi chờ [`audio.ensureReady()` ở audio.js:584–656](../frontend/audio.js#L584-L656) hoàn tất 4 việc:
+[`btnTalk.onclick`](../frontend/app.js#L365-L384) kiểm tra WebSocket đang mở, khóa tạm nút bấm, rồi chờ [`audio.ensureReady()` ở audio.js:584–656](../frontend/audio.js#L584-L656) hoàn tất 4 việc:
 
 1. **Khởi tạo `AudioContext`:** Tạo (hoặc `resume()`) bối cảnh âm thanh Web Audio ([audio.js:585–586](../frontend/audio.js#L585-L586)).
 2. **Chạy song song (`Promise.all`) 2 bước chuẩn bị nền ([audio.js:587–592](../frontend/audio.js#L587-L592)):**
@@ -161,11 +161,11 @@ Bước này gồm **2 pha nối tiếp nhau**: chuẩn bị hệ thống âm th
 
 | Bước | Bên thực hiện | Điều gì xảy ra trong mã nguồn |
 | --- | --- | --- |
-| 1 | **Trình duyệt** | `ensureReady()` xong, [`btnTalk.onclick`](../frontend/app.js#L373-L374) bật `callActive = true`, gọi [`startListeningTurn()`](../frontend/app.js#L351-L354) → [`openTurnWithPreRoll()`](../frontend/app.js#L284-L295). Hàm này đặt `waitingForListening = true`, `recording = false` (lượt đầu chưa có pre-roll) và gửi JSON `{"type": "turn.start"}` qua [`sendJson()`](../frontend/app.js#L97-L102). |
+| 1 | **Trình duyệt** | `ensureReady()` xong, [`btnTalk.onclick`](../frontend/app.js#L382-L383) bật `callActive = true`, gọi [`startListeningTurn()`](../frontend/app.js#L360-L363) → [`openTurnWithPreRoll()`](../frontend/app.js#L293-L304). Hàm này đặt `waitingForListening = true`, `recording = false` (lượt đầu chưa có pre-roll) và gửi JSON `{"type": "turn.start"}` qua [`sendJson()`](../frontend/app.js#L97-L102). |
 | 2 | **Backend (`main.py`)** | Vòng lặp `websocket.receive()` nhận chuỗi text ([main.py:87–90](../backend/main.py#L87-L90)) → [`_handle_ws_message()`](../backend/main.py#L50-L64) giải mã `json.loads()` → chuyển cho `session.handle_event(payload)`. |
 | 3 | **Backend (`voice.py`)** | [`handle_event()`](../backend/voice.py#L767-L770) gặp `turn.start` → gọi [`start_turn()`](../backend/voice.py#L722-L725) (giữ `turn_lock` để tránh đụng độ sự kiện) → [`_open_listening_turn()`](../backend/voice.py#L710-L720). |
 | 4 | **Backend (`voice.py`)** | `_open_listening_turn()` tạo `TurnState` với `turn_id` mới (`turn_xxxxxxxx`), gọi [`_replace_turn()`](../backend/voice.py#L242-L249) dọn lượt cũ (nếu có), gọi [`set_state(VoiceState.LISTENING, force=True)`](../backend/voice.py#L216-L223) để gửi ngay `voice.state` (`listening`, `turn_id`) về trình duyệt, rồi **chạy nền** [`_run_stt_turn(new_turn)`](../backend/voice.py#L514-L551). |
-| 5 | **Trình duyệt** | [`onMessage()`](../frontend/app.js#L201-L204) nhận `voice.state` → [`handleVoiceState()`](../frontend/app.js#L248-L274) lưu `currentTurnId`, tắt `waitingForListening`, bật `recording = true` và cập nhật nút **Gửi** sáng lên. Từ giây phút này, tiếng micro bắt đầu được gửi lên server. |
+| 5 | **Trình duyệt** | [`onMessage()`](../frontend/app.js#L210-L213) nhận `voice.state` → [`handleVoiceState()`](../frontend/app.js#L257-L283) lưu `currentTurnId`, tắt `waitingForListening`, bật `recording = true` và cập nhật nút **Gửi** sáng lên. Từ giây phút này, tiếng micro bắt đầu được gửi lên server. |
 
 > **Tại sao bạn có thể nói ngay dù Backend vẫn đang kết nối dịch vụ STT?**
 > Backend gửi `voice.state = "listening"` **trước khi** `STTClient.connect()` hoàn tất. Những khung âm thanh đầu tiên bạn nói sẽ xếp hàng theo thứ tự FIFO trong `turn.audio_queue`. Ngay khi Qwen3-ASR trả `ready`, `_run_stt_turn()` sẽ xả hết các gói đang chờ lên STT nên bạn **không bị nuốt âm tiết đầu câu**.
@@ -238,7 +238,7 @@ flowchart LR
    - Lưu lại `turn.last_partial_text = text` (dùng làm dự phòng nếu lúc chốt câu bị timeout).
    - Nếu `text` khác rỗng: đánh dấu `turn.has_speech = True`, cập nhật `last_speech_time`, và **hủy `no_speech_task`** (vì bạn đã bắt đầu nói).
    - Gửi `transcript.partial` qua WebSocket #1 về trình duyệt.
-4. [`onMessage()` ở app.js:205–207](../frontend/app.js#L205-L207) gán `youBox.textContent = m.text || ""` — **thay thế toàn bộ nội dung** (không nối chuỗi, vì `partial` của STT là văn bản cộng dồn).
+4. [`onMessage()` ở app.js:214–216](../frontend/app.js#L214-L216) gán `youBox.textContent = m.text || ""` — **thay thế toàn bộ nội dung** (không nối chuỗi, vì `partial` của STT là văn bản cộng dồn).
 
 ---
 
@@ -269,7 +269,7 @@ flowchart TD
 Chi tiết từng đường dẫn:
 
 1. **Bấm nút “Gửi” (chủ động):**
-   [`btnFinish.onclick`](../frontend/app.js#L377-L386) tắt `recording`, gọi [`audio.flush()`](../frontend/audio.js#L387-L414) để yêu cầu `MicProcessor` đẩy nốt vài chục mili-giây âm thanh lẻ cuối câu (có timer dự phòng `500 ms`), rồi mới gửi `{"type": "turn.finish", "turn_id": ...}` → [`handle_event()`](../backend/voice.py#L773-L774) → `finish_turn()`.
+   [`btnFinish.onclick`](../frontend/app.js#L386-L395) tắt `recording`, gọi [`audio.flush()`](../frontend/audio.js#L387-L414) để yêu cầu `MicProcessor` đẩy nốt vài chục mili-giây âm thanh lẻ cuối câu (có timer dự phòng `500 ms`), rồi mới gửi `{"type": "turn.finish", "turn_id": ...}` → [`handle_event()`](../backend/voice.py#L773-L774) → `finish_turn()`.
 2. **Tự động phát hiện dứt câu (Silero VAD ở STT + Smart Turn v3.2 ở Backend):**
    - Khi bạn đang nói, STT gửi `vad: speech_started` → [`_handle_vad()`](../backend/voice.py#L603-L610) đặt `is_vad_speaking = True`, `has_speech = True` và hủy các watcher chờ chốt câu.
    - Khi bạn ngừng nói, STT gửi `vad: speech_ended` → [`_handle_vad()`](../backend/voice.py#L611-L621) đặt `is_vad_speaking = False` và chạy nền [`_run_smart_turn()`](../backend/voice.py#L553-L585).
@@ -277,7 +277,7 @@ Chi tiết từng đường dẫn:
 3. **Dự phòng im lặng sau khi đã nói (`is_silence_timeout()`):**
    Mỗi khi nhận thêm khung âm thanh, [`handle_audio_frame()`](../backend/voice.py#L706-L707) kiểm tra [`is_silence_timeout()`](../backend/voice.py#L653-L664). Nếu đã có tiếng nói (`has_speech`) mà im lặng quá `5,0s` (khi có Smart Turn) hoặc `1,5s` (khi không nạp được model Smart Turn) thì tự chốt lượt. *(Nếu STT bị kẹt cờ `is_vad_speaking = True` không gửi `speech_ended`, ngưỡng tự nới lên `max(8.0, base * 2)` giây để tránh treo).*
 4. **Không nói gì từ đầu (`_watch_no_speech_timeout()`):**
-   Nếu sau `12,0s` từ lúc `stt_ready` mà vẫn `has_speech == False`, [`_watch_no_speech_timeout()`](../backend/voice.py#L587-L599) gọi [`cancel_turn()`](../backend/voice.py#L750-L760) đưa phiên về `IDLE` (không gọi LLM). Trình duyệt thấy chuyển `listening → idle` sẽ gọi `teardownCallState()` tắt cuộc gọi ([app.js:269–271](../frontend/app.js#L269-L271)).
+   Nếu sau `12,0s` từ lúc `stt_ready` mà vẫn `has_speech == False`, [`_watch_no_speech_timeout()`](../backend/voice.py#L587-L599) gọi [`cancel_turn()`](../backend/voice.py#L750-L760) đưa phiên về `IDLE` (không gọi LLM). Trình duyệt thấy chuyển `listening → idle` sẽ gọi `teardownCallState()` tắt cuộc gọi ([app.js:278–280](../frontend/app.js#L278-L280)).
 
 ### Điểm dễ bị lạc khi đọc code: `finish_turn()` không gọi LLM trực tiếp
 
@@ -329,7 +329,7 @@ flowchart LR
 1. **Task 1 — Sinh câu trả lời & tách câu ([`_produce_llm()`](../backend/voice.py#L344-L383)):**
 
    - Gọi [`build_messages()`](../backend/voice.py#L269-L274) ghép `[system prompt] + [lịch sử tối đa 8 cặp gần nhất] + [câu hỏi hiện tại]`, rồi mở HTTP SSE stream qua [`services.llm_stream()`](../backend/services.py#L380-L408) (hàm [`_parse_sse_delta()`](../backend/services.py#L345-L362) trích `choices[0].delta.content`).
-   - **Kênh hiển thị (nguyên văn):** Mỗi mảnh `delta` được gửi ngay về trình duyệt bằng `assistant.text.delta` → [app.js:213–218](../frontend/app.js#L213-L218) nối tiếp vào ô **Bot**.
+   - **Kênh hiển thị (nguyên văn):** Mỗi mảnh `delta` được gửi ngay về trình duyệt bằng `assistant.text.delta` → [app.js:222–227](../frontend/app.js#L222-L227) nối tiếp vào ô **Bot**.
    - **Kênh âm thanh (đã xử lý đọc thoại):** Song song đó, từng `delta` đi vào [`TTSStreamer.feed(delta)`](../backend/text_processing.py#L421-L433):
      - Tách câu theo dấu kết câu / xuống dòng (tránh cắt nhầm tại `TP.`, `v.v.`, `1.`, `...`).
      - Nếu gặp **bảng Markdown**, **khối code/biểu đồ** (`` ```...``` ``) hoặc **ảnh** (`![...](...)`) → [`_handle_block()`](../backend/text_processing.py#L380-L394) (bảng, biểu đồ) và [`_emit()`](../backend/text_processing.py#L396-L409) (ảnh) thay phần đọc bằng câu nhắc nhìn màn hình *(trong khi ô Bot vẫn hiện đầy đủ)*.
@@ -367,21 +367,21 @@ flowchart LR
    - Gói 2 (Binary): dữ liệu PCM thô tương ứng.
 2. **[Trình duyệt] Ghép cặp và xếp lịch phát mượt qua loa:**
 
-   - Khi nhận gói 1, [`onMessage()` ở app.js:222–225](../frontend/app.js#L222-L225) lưu metadata vào `pendingChunkMeta` và cập nhật `audio.setSampleRate(m.sample_rate)`.
-   - Khi nhận gói 2 (nhị phân), [nhánh `typeof ev.data !== "string"` ở app.js:173–179](../frontend/app.js#L173-L179) lấy `pendingChunkMeta`, kiểm tra đúng `currentTurnId` hiện tại (lọc bỏ mảnh âm thanh trễ của lượt cũ) rồi gọi [`audio.playPcm(ev.data)`](../frontend/audio.js#L658-L686).
+   - Khi nhận gói 1, [`onMessage()` ở app.js:231–234](../frontend/app.js#L231-L234) lưu metadata vào `pendingChunkMeta` và cập nhật `audio.setSampleRate(m.sample_rate)`.
+   - Khi nhận gói 2 (nhị phân), [nhánh `typeof ev.data !== "string"` ở app.js:182–188](../frontend/app.js#L182-L188) lấy `pendingChunkMeta`, kiểm tra đúng `currentTurnId` hiện tại (lọc bỏ mảnh âm thanh trễ của lượt cũ) rồi gọi [`audio.playPcm(ev.data)`](../frontend/audio.js#L658-L686).
    - `playPcm()` đổi `Int16` → `Float32`, tạo `AudioBufferSourceNode` nối vào `ttsGain` (đi qua WebRTC AEC loopback ra loa, đồng thời đưa vào Input 1 của `MicProcessor`), và dùng mốc thời gian `playHead` để xếp các đoạn nối đuôi khít nhau không bị đè hay khựng. Mỗi `source` đang chờ/phát được lưu trong tập `playingSources`.
 3. **[Backend → Trình duyệt] Phân biệt “server gửi hết” và “loa phát hết”:**
 
    - Server gửi `assistant.audio.done` ngay khi đọc xong luồng TTS. Tuy nhiên lúc đó loa trình duyệt thường vẫn còn vài giây âm thanh đang xếp lịch trong `playingSources`.
-   - Tại [app.js:226–229](../frontend/app.js#L226-L229): nếu `audio.isPlaying()` còn `true`, client đặt cờ `awaitingPlaybackEnd = true` và đợi. Khi `source` cuối cùng chạy xong (`source.onended` ở [audio.js:681–684](../frontend/audio.js#L681-L684)), `playingSources` rỗng → [`onPlaybackChange()`](../frontend/app.js#L84-L87) gọi [`queueNextTurn(true)`](../frontend/app.js#L318-L330).
+   - Tại [app.js:235–238](../frontend/app.js#L235-L238): nếu `audio.isPlaying()` còn `true`, client đặt cờ `awaitingPlaybackEnd = true` và đợi. Khi `source` cuối cùng chạy xong (`source.onended` ở [audio.js:681–684](../frontend/audio.js#L681-L684)), `playingSources` rỗng → [`onPlaybackChange()`](../frontend/app.js#L84-L87) gọi [`queueNextTurn(true)`](../frontend/app.js#L327-L339).
 4. **[Trình duyệt → Backend] Báo phát xong (`playback.done`) → về `idle`:**
 
    - `queueNextTurn(true)` gửi `{"type": "playback.done", "turn_id": ...}`.
    - Backend nhận tại [`handle_event()` → `complete_playback()`](../backend/voice.py#L762-L778) và gọi `set_state(VoiceState.IDLE)`.
 5. **[Trình duyệt] Đợi 600 ms rồi tự động mở lượt mới:**
 
-   - Ngay trong `queueNextTurn()`, client hẹn giờ `autoListenTimer = setTimeout(..., 600)` ([app.js:324–329](../frontend/app.js#L324-L329)). Trong 600 ms này giao diện hiện **Chờ nghe tiếp...**.
-   - Hết 600 ms, nếu cuộc gọi vẫn đang hoạt động (`callActive`) và bạn chưa bấm dừng hay ngắt lời sớm, trình duyệt gọi `startListeningTurn({ includePreRoll: true })`: gửi `turn.start` kèm **416 ms âm thanh pre-roll** (`sendPreRollPcm`, [app.js:276–282](../frontend/app.js#L276-L282)) để lỡ bạn vừa mở miệng nói trong lúc chờ thì vẫn không mất đầu câu.
+   - Ngay trong `queueNextTurn()`, client hẹn giờ `autoListenTimer = setTimeout(..., 600)` ([app.js:333–338](../frontend/app.js#L333-L338)). Trong 600 ms này giao diện hiện **Chờ nghe tiếp...**.
+   - Hết 600 ms, nếu cuộc gọi vẫn đang hoạt động (`callActive`) và bạn chưa bấm dừng hay ngắt lời sớm, trình duyệt gọi `startListeningTurn({ includePreRoll: true })`: gửi `turn.start` kèm **416 ms âm thanh pre-roll** (`sendPreRollPcm`, [app.js:285–291](../frontend/app.js#L285-L291)) để lỡ bạn vừa mở miệng nói trong lúc chờ thì vẫn không mất đầu câu.
    - Quy trình quay lại **Mục 3 (Pha 3B)** trên cùng `session_id` với một `turn_id` mới!
 
 ---
@@ -399,10 +399,10 @@ Micro luôn chạy **1 chế độ duy nhất** trong suốt cuộc gọi, nên 
    - Độ lớn tiếng micro (`micRms`) vượt cổng chống vọng loa (`rmsThresh`, tính từ năng lượng loa tham chiếu `ttsRefEnv` ở Input 1).
    - Duy trì liên tiếp **3 khung (`96 ms`)** khi có AEC hoặc **4 khung (`128 ms`)** khi không có AEC.
 2. **Cắt loa tức thì & gửi Pre-roll (`app.js`):**
-   [`handleBargeIn()` ở app.js:297–305](../frontend/app.js#L297-L305) lập tức:
+   [`handleBargeIn()` ở app.js:306–314](../frontend/app.js#L306-L314) lập tức:
 
-   - Gọi [`stopPlayback()`](../frontend/app.js#L312-L316) cắt tiếng loa ngay tại chỗ (giảm `ttsGain` về 0, mute `<audio>`, dừng mọi `playingSources`).
-   - Gọi [`openTurnWithPreRoll({ type: "turn.interrupt", turn_id: targetTurnId }, preRollPcm)`](../frontend/app.js#L284-L295): đánh dấu `ignoredTurnId = currentTurnId` (để bỏ qua mọi gói chữ/âm thanh trễ của lượt cũ trong [`shouldIgnoreEvent()`](../frontend/app.js#L109-L121)), bật `waitingForListening = true` và `recording = true`, gửi `turn.interrupt`, rồi đẩy nối đuôi ngay **416 ms âm thanh pre-roll** (chia thành các khung 3.200 byte) cùng tiếng micro đang nói tiếp.
+   - Gọi [`stopPlayback()`](../frontend/app.js#L321-L325) cắt tiếng loa ngay tại chỗ (giảm `ttsGain` về 0, mute `<audio>`, dừng mọi `playingSources`).
+   - Gọi [`openTurnWithPreRoll({ type: "turn.interrupt", turn_id: targetTurnId }, preRollPcm)`](../frontend/app.js#L293-L304): đánh dấu `ignoredTurnId = currentTurnId` (để bỏ qua mọi gói chữ/âm thanh trễ của lượt cũ trong [`shouldIgnoreEvent()`](../frontend/app.js#L118-L130)), bật `waitingForListening = true` và `recording = true`, gửi `turn.interrupt`, rồi đẩy nối đuôi ngay **416 ms âm thanh pre-roll** (chia thành các khung 3.200 byte) cùng tiếng micro đang nói tiếp.
 3. **Backend hủy lượt cũ và mở lượt mới (`voice.py`):**
    [`interrupt_turn()`](../backend/voice.py#L727-L733) gọi `_open_listening_turn(emit_stop_playback=True)`: hủy toàn bộ task LLM/TTS của lượt cũ (`active_tasks`), đóng stream HTTP/STT cũ, **giữ nguyên kết nối WebSocket và lịch sử hội thoại**, phát `playback.stop` (lượt cũ) + `voice.state("listening")` (lượt mới), và đưa toàn bộ gói pre-roll vừa đến vào `audio_queue` của lượt mới để nhận dạng trọn vẹn từ đầu câu nói chen!
 
@@ -412,9 +412,9 @@ Micro luôn chạy **1 chế độ duy nhất** trong suốt cuộc gọi, nên 
 
 | Thao tác | Nơi bắt đầu ở Frontend | Sự kiện gửi Backend | Xử lý ở Backend | WebSocket & Lịch sử (`history`) |
 | --- | --- | --- | --- | --- |
-| **Nói chen (Barge-in)** | [`drainVadQueue()`](../frontend/audio.js#L433-L452) → [`handleBargeIn()`](../frontend/app.js#L297-L305) | `turn.interrupt` + pre-roll PCM | [`interrupt_turn()`](../backend/voice.py#L727-L733) hủy task lượt cũ, mở `TurnState` mới (`LISTENING`). | **Giữ nguyên** cả kết nối lẫn lịch sử. |
-| **Bấm “Dừng nói”** | [`btnStop.onclick`](../frontend/app.js#L387-L392) → `teardownCallState()` tắt micro và loa | `session.cancel` | [`cancel_turn()`](../backend/voice.py#L750-L760) hủy lượt hiện tại, gửi `playback.stop`, về `IDLE`. | **Giữ nguyên** kết nối và lịch sử (chỉ dừng cuộc gọi). |
-| **Bấm “Hội thoại mới”** | [`btnReset.onclick`](../frontend/app.js#L393-L399) → `teardownCallState()` → [`connect()`](../frontend/app.js#L123-L137) | Đóng WebSocket cũ, mở WebSocket mới | Khối `finally` ở [main.py:96–97](../backend/main.py#L96-L97) gọi [`session.close()`](../backend/voice.py#L251-L258), sau đó tạo `VoiceSession` mới. | **Tạo kết nối mới**, **xóa sạch lịch sử cũ**. |
+| **Nói chen (Barge-in)** | [`drainVadQueue()`](../frontend/audio.js#L433-L452) → [`handleBargeIn()`](../frontend/app.js#L306-L314) | `turn.interrupt` + pre-roll PCM | [`interrupt_turn()`](../backend/voice.py#L727-L733) hủy task lượt cũ, mở `TurnState` mới (`LISTENING`). | **Giữ nguyên** cả kết nối lẫn lịch sử. |
+| **Bấm “Dừng nói”** | [`btnStop.onclick`](../frontend/app.js#L396-L401) → `teardownCallState()` tắt micro và loa | `session.cancel` | [`cancel_turn()`](../backend/voice.py#L750-L760) hủy lượt hiện tại, gửi `playback.stop`, về `IDLE`. | **Giữ nguyên** kết nối và lịch sử (chỉ dừng cuộc gọi). |
+| **Bấm “Hội thoại mới”** | [`btnReset.onclick`](../frontend/app.js#L402-L408) → `teardownCallState()` → [`connect()`](../frontend/app.js#L132-L146) | Đóng WebSocket cũ, mở WebSocket mới | Khối `finally` ở [main.py:96–97](../backend/main.py#L96-L97) gọi [`session.close()`](../backend/voice.py#L251-L258), sau đó tạo `VoiceSession` mới. | **Tạo kết nối mới**, **xóa sạch lịch sử cũ**. |
 
 ---
 
@@ -429,7 +429,7 @@ Micro luôn chạy **1 chế độ duy nhất** trong suốt cuộc gọi, nên 
    window.VOICEBOT_DEBUG = true
    ```
 
-   (xem [app.js:184–193](../frontend/app.js#L184-L193)).
+   (xem [app.js:193–202](../frontend/app.js#L193-L202)).
 3. Lần đầu thử nghiệm, nên bấm nút **Gửi** để tự chủ động thời điểm chốt câu và dễ quan sát thứ tự gói tin.
 
 ### Trình tự gói tin điển hình của 1 lượt hỏi – đáp
@@ -465,14 +465,14 @@ Trình duyệt gửi → Backend                    Backend gửi → Trình duy
 
 | Bạn muốn biết điều gì? | Đặt breakpoint tại | Giá trị nên kiểm tra |
 | --- | --- | --- |
-| Trang web đang kết nối tới URL nào? | [frontend/app.js:145](../frontend/app.js#L145) | `url` |
+| Trang web đang kết nối tới URL nào? | [frontend/app.js:154](../frontend/app.js#L154) | `url` |
 | Backend tạo phiên khi nào? | [backend/main.py:79](../backend/main.py#L79) | `websocket`, bước qua dòng này xem `session.session_id` |
 | Nút bấm vừa gửi JSON gì lên server? | [frontend/app.js:101](../frontend/app.js#L101) | `str` |
 | Server phân loại gói text hay binary ở đâu? | [backend/main.py:53](../backend/main.py#L53) | `message` (xem khóa `"text"` hay `"bytes"`) |
 | Ai đã quyết định chốt câu nói? | [backend/voice.py:745](../backend/voice.py#L745) | Xem **Call Stack** (`handle_event`, `_run_smart_turn`, hay `handle_audio_frame`) và `turn.turn_id` |
 | Câu hỏi cuối cùng đưa vào LLM là gì? | [backend/voice.py:511](../backend/voice.py#L511) | `final_text` |
 | Câu nào được tách ra gửi cho TTS? | [backend/voice.py:368](../backend/voice.py#L368) | `sentence` |
-| Trình duyệt phát mảnh âm thanh ở đâu? | [frontend/app.js:177](../frontend/app.js#L177) | `meta.turn_id`, `meta.chunk_id`, `ev.data.byteLength` |
+| Trình duyệt phát mảnh âm thanh ở đâu? | [frontend/app.js:186](../frontend/app.js#L186) | `meta.turn_id`, `meta.chunk_id`, `ev.data.byteLength` |
 
 ### Mẹo debug không cần micro và không sợ hết timeout
 

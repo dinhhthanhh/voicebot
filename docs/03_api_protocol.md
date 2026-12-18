@@ -35,7 +35,7 @@ Endpoint mặc định (local):
 ws://127.0.0.1:8000/ws/voice
 ```
 
-Production phải dùng `wss://` sau khi cấu hình TLS/reverse proxy; hiện bản local kết nối thẳng tới `ws://127.0.0.1:8000/ws/voice` (hoặc `ws://localhost:8000/ws/voice`).
+Production tự suy ra theo `location.host` và dùng `wss://` khi truy cập qua HTTPS (cần TLS/reverse proxy định tuyến `/ws/voice` tới backend `:8000`, hoặc ghi đè qua `window.VOICEBOT_WS_URL`). Khi chạy local HTTP trên `localhost`/`127.0.0.1`/`[::1]` ở cổng khác `8000` (ví dụ `:3000`), frontend tự nối thẳng tới `ws://<hostname>:8000/ws/voice`.
 
 Một WebSocket nội bộ tồn tại trong một Voice session. Dùng JSON text cho control/event và binary cho audio. Vì WebSocket bảo toàn thứ tự message, khi gửi audio TTS, backend gửi metadata JSON ngay trước binary payload tương ứng; frontend phải đọc hai message theo cặp.
 

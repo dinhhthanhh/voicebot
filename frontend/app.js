@@ -102,8 +102,17 @@
     }
 
     function resolveWsUrl() {
-        const host = location.hostname === "localhost" ? "localhost" : "127.0.0.1";
-        return `ws://${host}:8000/ws/voice`;
+        if (typeof window.VOICEBOT_WS_URL === "string" && window.VOICEBOT_WS_URL.trim()) {
+            return window.VOICEBOT_WS_URL.trim();
+        }
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        if (!location.host) return "ws://127.0.0.1:8000/ws/voice";
+        const hostName = location.hostname === "::1" ? "[::1]" : location.hostname;
+        const isLocal = hostName === "localhost" || hostName === "127.0.0.1" || hostName === "[::1]";
+        if (location.protocol === "http:" && isLocal && location.port && location.port !== "8000") {
+            return `${proto}//${hostName}:8000/ws/voice`;
+        }
+        return `${proto}//${location.host}/ws/voice`;
     }
 
     function shouldIgnoreEvent(m) {
