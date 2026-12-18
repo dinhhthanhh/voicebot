@@ -309,14 +309,23 @@ class VoiceSession:
         stop_playback: bool = False,
     ) -> None:
         if isinstance(exc, services.ServiceError):
-            logger.error("Lỗi service turn [%s]: %s", turn_id, exc)
+            if exc.raw_payload is not None:
+                logger.error(
+                    "Lỗi service turn [%s] (%s): %s | payload=%r",
+                    turn_id,
+                    exc.code,
+                    exc,
+                    exc.raw_payload,
+                )
+            else:
+                logger.error("Lỗi service turn [%s] (%s): %s", turn_id, exc.code, exc)
             code = exc.code
         else:
             logger.exception("Lỗi pipeline turn [%s]: %s", turn_id, exc)
             code = default_code
         await self._fail_turn(
             code,
-            str(exc),
+            services.get_client_error_message(code, exc),
             turn_id=turn_id,
             stop_playback=stop_playback or self.state == VoiceState.SPEAKING,
         )
@@ -374,7 +383,10 @@ class VoiceSession:
             raise
         except Exception as exc:
             logger.exception("Lỗi LLM không xác định turn [%s]: %s", turn_id, exc)
-            raise services.LLMError(f"Lỗi LLM stream: {exc}", code="LLM_STREAM_ERROR") from exc
+            raise services.LLMError(
+                services.get_client_error_message("LLM_STREAM_ERROR"),
+                code="LLM_STREAM_ERROR",
+            ) from exc
         finally:
             first_sentence_event.set()
             if not flushed:
@@ -451,7 +463,10 @@ class VoiceSession:
             raise
         except Exception as exc:
             logger.exception("Lỗi TTS không xác định turn [%s]: %s", turn_id, exc)
-            raise services.TTSError(f"Lỗi TTS stream: {exc}", code="TTS_STREAM_ERROR") from exc
+            raise services.TTSError(
+                services.get_client_error_message("TTS_STREAM_ERROR"),
+                code="TTS_STREAM_ERROR",
+            ) from exc
 
     async def _speak_prompt(self, turn_id: str, prompt: str) -> None:
         if not self.is_active_turn(turn_id):
@@ -638,6 +653,7 @@ class VoiceSession:
             raise services.STTError(
                 event.get("message", "Lỗi STT"),
                 code=event.get("error_code") or event.get("code") or "STT_ERROR",
+                raw_payload=event,
             )
 
     async def _forward_stt(self, stt: services.STTClient, turn_id: str) -> None:

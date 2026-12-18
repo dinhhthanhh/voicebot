@@ -32,13 +32,51 @@ from backend.config import settings
 
 logger = logging.getLogger("services")
 
-# Ánh xạ mã lỗi kỹ thuật từ Qwen3-ASR sang thông báo tiếng Việt thân thiện cho người dùng
-_STT_FRIENDLY_MESSAGES = {
+# Ánh xạ mã lỗi kỹ thuật sang thông báo tiếng Việt chung an toàn cho client
+_CLIENT_ERROR_MESSAGES: dict[str, str] = {
     "OVERLOADED": "Dịch vụ nhận dạng giọng nói đang quá tải, vui lòng thử lại sau ít giây.",
     "QUEUE_TIMEOUT": "Dịch vụ nhận dạng giọng nói đang quá tải, vui lòng thử lại sau ít giây.",
     "AUDIO_TOO_LONG": "Câu nói quá dài (tối đa 600 giây).",
     "INVALID_AUDIO_FORMAT": "Lỗi định dạng âm thanh (sai sample rate, kênh hoặc frame byte lẻ).",
+    "MODEL_INFERENCE_FAILED": "Dịch vụ nhận dạng giọng nói gặp lỗi xử lý, vui lòng thử lại.",
+    "STT_CONNECT_FAILED": "Không thể kết nối tới dịch vụ nhận dạng giọng nói.",
+    "STT_START_FAILED": "Không thể khởi tạo phiên nhận dạng giọng nói.",
+    "STT_TIMEOUT": "Hết thời gian chờ phản hồi từ dịch vụ nhận dạng giọng nói.",
+    "STT_RECV_ERROR": "Lỗi nhận dữ liệu từ dịch vụ nhận dạng giọng nói.",
+    "STT_FORWARD_ERROR": "Lỗi xử lý luồng nhận dạng giọng nói.",
+    "STT_ERROR": "Lỗi dịch vụ nhận dạng giọng nói.",
+    "CONNECTION_CLOSED": "Kết nối tới dịch vụ nhận dạng giọng nói bị gián đoạn.",
+    "LLM_TIMEOUT": "Hết thời gian chờ phản hồi từ trợ lý AI.",
+    "LLM_CONNECTION_ERROR": "Không thể kết nối tới dịch vụ AI.",
+    "LLM_STREAM_ERROR": "Lỗi trong quá trình nhận phản hồi từ dịch vụ AI.",
+    "TTS_TIMEOUT": "Hết thời gian chờ tạo giọng nói phản hồi.",
+    "TTS_CONNECTION_ERROR": "Không thể kết nối tới dịch vụ đọc giọng nói.",
+    "TTS_EMPTY_AUDIO": "Dịch vụ đọc giọng nói không trả về âm thanh.",
+    "TTS_INVALID_AUDIO": "Dữ liệu âm thanh phản hồi không hợp lệ.",
+    "TTS_STREAM_ERROR": "Lỗi trong quá trình phát giọng nói phản hồi.",
+    "CONFIG_ERROR": "Hệ thống chưa được cấu hình đầy đủ, vui lòng liên hệ quản trị viên.",
+    "PIPELINE_ERROR": "Hệ thống gặp lỗi khi xử lý yêu cầu.",
 }
+
+
+def get_client_error_message(code: str, exc: BaseException | None = None) -> str:
+    """Trả về thông báo chung an toàn cho client theo mã lỗi/loại ngoại lệ, tránh rò rỉ chi tiết nội bộ."""
+    if msg := _CLIENT_ERROR_MESSAGES.get(code):
+        return msg
+    if code.startswith("HTTP_"):
+        if isinstance(exc, TTSError):
+            return "Dịch vụ đọc giọng nói tạm thời không khả dụng."
+        if isinstance(exc, LLMError):
+            return "Dịch vụ AI tạm thời không khả dụng."
+        return "Dịch vụ bên ngoài tạm thời không khả dụng."
+    for err_cls, fallback_code in (
+        (STTError, "STT_ERROR"),
+        (LLMError, "LLM_STREAM_ERROR"),
+        (TTSError, "TTS_STREAM_ERROR"),
+    ):
+        if isinstance(exc, err_cls):
+            return _CLIENT_ERROR_MESSAGES[fallback_code]
+    return _CLIENT_ERROR_MESSAGES["PIPELINE_ERROR"]
 
 
 # =============================================================================
@@ -58,7 +96,7 @@ class STTError(ServiceError):
 
     def __init__(self, message: str, code: str = "STT_ERROR", raw_payload: Any = None) -> None:
         super().__init__(
-            _STT_FRIENDLY_MESSAGES.get(code, message),
+            _CLIENT_ERROR_MESSAGES.get(code, message),
             code=code,
             raw_payload=raw_payload,
         )
@@ -105,9 +143,12 @@ class STTClient:
     def _raise_if_error(self, default_code: str, default_msg: str) -> None:
         """Ném `STTError` nếu đã ghi nhận `error_payload` từ server hoặc sự cố đường truyền."""
         if self.error_payload:
+            code = str(self.error_payload.get("error_code") or self.error_payload.get("code") or default_code)
+            raw_msg = str(self.error_payload.get("message") or default_msg)
+            logger.error("STT [%s/%s] báo lỗi (%s): %s", self.session_id, self.turn_id, code, raw_msg)
             raise STTError(
-                str(self.error_payload.get("message") or default_msg),
-                code=str(self.error_payload.get("error_code") or self.error_payload.get("code") or default_code),
+                raw_msg,
+                code=code,
                 raw_payload=self.error_payload,
             )
 
@@ -161,7 +202,11 @@ class STTClient:
         except Exception as exc:
             logger.warning("Lỗi nhận dữ liệu STT [%s/%s]: %s", self.session_id, self.turn_id, exc)
             if not self.error_payload:
-                self.error_payload = {"type": "error", "error_code": "STT_RECV_ERROR", "message": str(exc)}
+                self.error_payload = {
+                    "type": "error",
+                    "error_code": "STT_RECV_ERROR",
+                    "message": _CLIENT_ERROR_MESSAGES["STT_RECV_ERROR"],
+                }
                 await self.event_queue.put(self.error_payload)
         finally:
             self.is_done.set()
@@ -264,8 +309,9 @@ class STTClient:
 
         if isinstance(last_error, STTError):
             raise last_error
+        logger.error("Không thể kết nối dịch vụ STT sau %d lần thử: %s", attempts, last_error)
         raise STTError(
-            f"Không thể kết nối dịch vụ STT sau {attempts} lần thử: {last_error}",
+            _CLIENT_ERROR_MESSAGES["STT_CONNECT_FAILED"],
             code="STT_CONNECT_FAILED",
         )
 
@@ -350,10 +396,14 @@ def _parse_sse_delta(data_str: str) -> str | None:
         return None
     if not isinstance(chunk, dict):
         return None
-    if "error" in chunk:
-        err = chunk["error"]
+    if (err := chunk.get("error")) is not None:
         err_msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise LLMError(f"LLM trả về lỗi stream: {err_msg}", code="LLM_STREAM_ERROR")
+        logger.error("LLM trả về lỗi stream: %s", err_msg)
+        raise LLMError(
+            _CLIENT_ERROR_MESSAGES["LLM_STREAM_ERROR"],
+            code="LLM_STREAM_ERROR",
+            raw_payload=err,
+        )
 
     choices = chunk.get("choices")
     first = choices[0] if isinstance(choices, list) and choices else None
@@ -392,7 +442,11 @@ async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
         ) as resp:
             if resp.status_code != 200:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                raise LLMError(f"LLM trả về {resp.status_code}: {err_body}", code=f"HTTP_{resp.status_code}")
+                logger.error("LLM trả về HTTP %s: %s", resp.status_code, err_body)
+                raise LLMError(
+                    f"LLM trả về HTTP {resp.status_code}.",
+                    code=f"HTTP_{resp.status_code}",
+                )
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if not line.startswith("data:"):
@@ -405,7 +459,10 @@ async def llm_stream(messages: list[dict[str, str]]) -> AsyncIterator[str]:
     except httpx.TimeoutException as exc:
         raise LLMError(f"Hết thời gian chờ phản hồi LLM sau {timeout}s.", code="LLM_TIMEOUT") from exc
     except httpx.RequestError as exc:
-        raise LLMError(f"Lỗi kết nối tới LLM: {exc}", code="LLM_CONNECTION_ERROR") from exc
+        logger.error("Lỗi kết nối tới LLM: %s", exc)
+        raise LLMError(
+            _CLIENT_ERROR_MESSAGES["LLM_CONNECTION_ERROR"], code="LLM_CONNECTION_ERROR"
+        ) from exc
 
 
 # =============================================================================
@@ -479,8 +536,9 @@ async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]:
         ) as resp:
             if resp.status_code != 200:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                logger.error("ZeroTTS trả về HTTP %s: %s", resp.status_code, err_body)
                 raise TTSError(
-                    f"ZeroTTS trả về HTTP {resp.status_code}: {err_body}",
+                    f"ZeroTTS trả về HTTP {resp.status_code}.",
                     code=f"HTTP_{resp.status_code}",
                 )
             async for item in _iter_wav_pcm(resp):
@@ -490,7 +548,10 @@ async def tts_stream(text: str) -> AsyncIterator[tuple[bytes, int]]:
             f"Hết thời gian chờ phản hồi TTS sau {timeout}s.", code="TTS_TIMEOUT"
         ) from exc
     except httpx.RequestError as exc:
-        raise TTSError(f"Lỗi kết nối tới TTS: {exc}", code="TTS_CONNECTION_ERROR") from exc
+        logger.error("Lỗi kết nối tới TTS: %s", exc)
+        raise TTSError(
+            _CLIENT_ERROR_MESSAGES["TTS_CONNECTION_ERROR"], code="TTS_CONNECTION_ERROR"
+        ) from exc
 
 
 # =============================================================================

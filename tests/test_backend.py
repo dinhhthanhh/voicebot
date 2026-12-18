@@ -39,9 +39,16 @@ def _mock_http_stream(
     *,
     chunks: list[bytes] | None = None,
     lines: list[str] | None = None,
+    status_code: int = 200,
+    body: bytes = b"",
 ) -> None:
+    resp_status = status_code
+
     class MockResp:
-        status_code = 200
+        status_code = resp_status
+
+        async def aread(self) -> bytes:
+            return body
 
         async def aiter_bytes(self):
             for chunk in chunks or []:
@@ -293,24 +300,98 @@ def test_tts_streamer_replaces_tables_charts_and_images_with_screen_notes():
 # 3. Tests cho Service Adapters (backend/services.py)
 # =============================================================================
 @pytest.mark.anyio
-async def test_parse_sse_delta_and_llm_stream(monkeypatch: pytest.MonkeyPatch):
+async def test_parse_sse_delta_and_llm_stream(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     assert services._parse_sse_delta('{"choices": [{"delta": {"content": "Chào"}}]}') == "Chào"
+    assert (
+        services._parse_sse_delta('{"error": null, "choices": [{"delta": {"content": "Ổn"}}]}')
+        == "Ổn"
+    )
+    assert services._parse_sse_delta('{"error": null}') is None
     assert services._parse_sse_delta('{"choices": [{"delta": {"reasoning_content": "x"}}]}') is None
     assert services._parse_sse_delta("not-json") is None
-    with pytest.raises(services.LLMError) as exc_info:
-        services._parse_sse_delta('{"error": {"message": "overloaded"}}')
+    with caplog.at_level("ERROR", logger="services"), pytest.raises(services.LLMError) as exc_info:
+        services._parse_sse_delta('{"error": {"message": "overloaded http://10.0.0.9/internal"}}')
     assert exc_info.value.code == "LLM_STREAM_ERROR"
+    assert "http://10.0.0.9" not in str(exc_info.value)
+    assert "overloaded http://10.0.0.9/internal" in caplog.text
 
     _mock_http_stream(
         monkeypatch,
         lines=[
-            'data: {"choices": [{"delta": {"content": "Xin "}}]}',
+            'data: {"error": null, "choices": [{"delta": {"content": "Xin "}}]}',
             'data: {"choices": [{"delta": {"content": "chào"}}]}',
             "data: [DONE]",
         ],
     )
     tokens = [tok async for tok in services.llm_stream([{"role": "user", "content": "alo"}])]
     assert tokens == ["Xin ", "chào"]
+
+    # HTTP error từ LLM/TTS phải log chi tiết ở server nhưng không đưa err_body vào message exception
+    caplog.clear()
+    _mock_http_stream(
+        monkeypatch, status_code=502, body=b"upstream http://10.2.3.4:8001/v1/secret failed"
+    )
+    with caplog.at_level("ERROR", logger="services"), pytest.raises(services.LLMError) as llm_http:
+        _ = [tok async for tok in services.llm_stream([{"role": "user", "content": "alo"}])]
+    assert llm_http.value.code == "HTTP_502"
+    assert "10.2.3.4" not in str(llm_http.value)
+    assert "10.2.3.4:8001/v1/secret" in caplog.text
+
+    caplog.clear()
+    _mock_http_stream(
+        monkeypatch, status_code=503, body=b"tts http://10.2.3.5:9000/internal traceback"
+    )
+    with caplog.at_level("ERROR", logger="services"), pytest.raises(services.TTSError) as tts_http:
+        _ = [item async for item in services.tts_stream("Xin chào")]
+    assert tts_http.value.code == "HTTP_503"
+    assert "10.2.3.5" not in str(tts_http.value)
+    assert "10.2.3.5:9000/internal" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_fail_from_exc_sanitizes_client_error_messages(caplog: pytest.LogCaptureFixture):
+    cases = [
+        (
+            services.LLMError("secret http://10.9.9.1/vllm", code="HTTP_502"),
+            "HTTP_502",
+            "10.9.9.1",
+        ),
+        (
+            services.TTSError("secret http://10.9.9.2/tts", code="HTTP_503"),
+            "HTTP_503",
+            "10.9.9.2",
+        ),
+        (
+            services.STTError(
+                "CUDA OOM /srv/models/secret",
+                code="CUSTOM_UPSTREAM",
+                raw_payload={"type": "error", "message": "CUDA OOM /srv/models/secret"},
+            ),
+            "CUSTOM_UPSTREAM",
+            "CUDA OOM",
+        ),
+        (
+            RuntimeError("DB_PASSWORD=topsecret /app/internal.py"),
+            "PIPELINE_ERROR",
+            "topsecret",
+        ),
+    ]
+    with caplog.at_level("ERROR", logger="voice"):
+        for idx, (exc, expected_code, secret) in enumerate(cases):
+            session, events, _chunks = _make_session(f"sess_sanitize_{idx}")
+            session.current_turn = TurnState(turn_id="turn_err")
+            session.state = VoiceState.THINKING
+            await session._fail_from_exc("turn_err", exc)
+            err_events = [e for e in events if e["type"] == "session.error"]
+            assert len(err_events) == 1
+            assert err_events[0]["code"] == expected_code
+            assert secret not in err_events[0]["message"]
+            assert err_events[0]["message"]
+            await session.close()
+    assert "topsecret" in caplog.text
+    assert "CUDA OOM /srv/models/secret" in caplog.text
 
 
 @pytest.mark.anyio

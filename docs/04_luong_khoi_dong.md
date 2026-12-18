@@ -70,7 +70,7 @@ Khi Uvicorn chạy `backend.main:app`, Python đi qua **3 giai đoạn** rõ r�
 2. **Đọc cấu hình và system prompt:** [config.py:102–107](../backend/config.py#L102-L107) gọi `settings = get_settings()` để khởi tạo đối tượng `Settings` (chỉ đọc 1 lần nhờ `@lru_cache`).
    - Thứ tự ưu tiên cấu hình ([config.py:25](../backend/config.py#L25)): **biến môi trường hệ thống** > `backend/.env` > `.env` ở thư mục gốc > giá trị mặc định.
    - Nếu chưa đặt `LLM_SYSTEM_PROMPT`, hàm [`_load_default_prompt()`](../backend/config.py#L88-L95) tự động đọc nội dung file [backend/prompt.txt](../backend/prompt.txt).
-3. **Tạo sẵn bộ phát hiện dứt câu (chưa nạp model):** [services.py:595](../backend/services.py#L595) khởi tạo biến dùng chung `smart_turn_detector = SmartTurnDetector()`. Lúc này mới tạo đối tượng và `ThreadPoolExecutor` (2 luồng), **chưa** nạp file ONNX nặng vào RAM.
+3. **Tạo sẵn bộ phát hiện dứt câu (chưa nạp model):** [services.py:656](../backend/services.py#L656) khởi tạo biến dùng chung `smart_turn_detector = SmartTurnDetector()`. Lúc này mới tạo đối tượng và `ThreadPoolExecutor` (2 luồng), **chưa** nạp file ONNX nặng vào RAM.
 4. **Tạo ứng dụng FastAPI và đăng ký đường dẫn:** [main.py:39–47](../backend/main.py#L39-L47) và [main.py:69–70](../backend/main.py#L69-L70) tạo `app = FastAPI(lifespan=lifespan)` và đăng ký 2 endpoint:
    - `GET /health`: kiểm tra server sống và model Smart Turn đã sẵn sàng chưa.
    - `WebSocket /ws/voice`: điểm nhận kết nối thoại từ trình duyệt.
@@ -78,7 +78,7 @@ Khi Uvicorn chạy `backend.main:app`, Python đi qua **3 giai đoạn** rõ r�
 #### Giai đoạn B — Khởi động ứng dụng (Startup — phần trước `yield` trong `lifespan`)
 
 - **Bước 5 — Nạp model Smart Turn ONNX:** Trước khi mở cổng nhận kết nối, FastAPI chạy [`lifespan()` ở main.py:29–36](../backend/main.py#L29-L36).
-  - Dòng 32 gọi `await asyncio.to_thread(services.smart_turn_detector.load_model)` để nạp file `models/smart-turn-v3.2-cpu.onnx` và `WhisperFeatureExtractor` ([services.py:519–541](../backend/services.py#L519-L541)) trên một luồng riêng.
+  - Dòng 32 gọi `await asyncio.to_thread(services.smart_turn_detector.load_model)` để nạp file `models/smart-turn-v3.2-cpu.onnx` và `WhisperFeatureExtractor` ([services.py:580–602](../backend/services.py#L580-L602)) trên một luồng riêng.
   - Khi chạy tới `yield` (dòng 33), server bắt đầu nhận kết nối.
 
 #### Giai đoạn C — Tắt server (Shutdown — phần sau `yield`)
@@ -163,8 +163,8 @@ Bước này gồm **2 pha nối tiếp nhau**: chuẩn bị hệ thống âm th
 | --- | --- | --- |
 | 1 | **Trình duyệt** | `ensureReady()` xong, [`btnTalk.onclick`](../frontend/app.js#L382-L383) bật `callActive = true`, gọi [`startListeningTurn()`](../frontend/app.js#L360-L363) → [`openTurnWithPreRoll()`](../frontend/app.js#L293-L304). Hàm này đặt `waitingForListening = true`, `recording = false` (lượt đầu chưa có pre-roll) và gửi JSON `{"type": "turn.start"}` qua [`sendJson()`](../frontend/app.js#L97-L102). |
 | 2 | **Backend (`main.py`)** | Vòng lặp `websocket.receive()` nhận chuỗi text ([main.py:87–90](../backend/main.py#L87-L90)) → [`_handle_ws_message()`](../backend/main.py#L50-L64) giải mã `json.loads()` → chuyển cho `session.handle_event(payload)`. |
-| 3 | **Backend (`voice.py`)** | [`handle_event()`](../backend/voice.py#L767-L770) gặp `turn.start` → gọi [`start_turn()`](../backend/voice.py#L722-L725) (giữ `turn_lock` để tránh đụng độ sự kiện) → [`_open_listening_turn()`](../backend/voice.py#L710-L720). |
-| 4 | **Backend (`voice.py`)** | `_open_listening_turn()` tạo `TurnState` với `turn_id` mới (`turn_xxxxxxxx`), gọi [`_replace_turn()`](../backend/voice.py#L242-L249) dọn lượt cũ (nếu có), gọi [`set_state(VoiceState.LISTENING, force=True)`](../backend/voice.py#L216-L223) để gửi ngay `voice.state` (`listening`, `turn_id`) về trình duyệt, rồi **chạy nền** [`_run_stt_turn(new_turn)`](../backend/voice.py#L514-L551). |
+| 3 | **Backend (`voice.py`)** | [`handle_event()`](../backend/voice.py#L783-L786) gặp `turn.start` → gọi [`start_turn()`](../backend/voice.py#L738-L741) (giữ `turn_lock` để tránh đụng độ sự kiện) → [`_open_listening_turn()`](../backend/voice.py#L726-L736). |
+| 4 | **Backend (`voice.py`)** | `_open_listening_turn()` tạo `TurnState` với `turn_id` mới (`turn_xxxxxxxx`), gọi [`_replace_turn()`](../backend/voice.py#L242-L249) dọn lượt cũ (nếu có), gọi [`set_state(VoiceState.LISTENING, force=True)`](../backend/voice.py#L216-L223) để gửi ngay `voice.state` (`listening`, `turn_id`) về trình duyệt, rồi **chạy nền** [`_run_stt_turn(new_turn)`](../backend/voice.py#L529-L566). |
 | 5 | **Trình duyệt** | [`onMessage()`](../frontend/app.js#L210-L213) nhận `voice.state` → [`handleVoiceState()`](../frontend/app.js#L257-L283) lưu `currentTurnId`, tắt `waitingForListening`, bật `recording = true` và cập nhật nút **Gửi** sáng lên. Từ giây phút này, tiếng micro bắt đầu được gửi lên server. |
 
 > **Tại sao bạn có thể nói ngay dù Backend vẫn đang kết nối dịch vụ STT?**
@@ -217,24 +217,24 @@ flowchart LR
    - [`onPcm` trong app.js:89–94](../frontend/app.js#L89-L94) kiểm tra WebSocket đang mở và đúng điều kiện gửi (`callActive && recording && serverState === "listening" && !audio.isPlaying()`, hoặc đang nối đuôi pre-roll lúc Barge-in / đang `flush` cuối câu) rồi gửi thẳng gói nhị phân `ws.send(pcm)`.
 3. **Backend kiểm tra, đệm cho Smart Turn và xếp hàng đợi (`main.py` → `voice.py`):**
 
-   - [main.py:65–66](../backend/main.py#L65-L66) nhận nhánh `bytes` và chuyển cho [`handle_audio_frame()` ở voice.py:666–707](../backend/voice.py#L666-L707).
+   - [main.py:65–66](../backend/main.py#L65-L66) nhận nhánh `bytes` và chuyển cho [`handle_audio_frame()` ở voice.py:682–723](../backend/voice.py#L682-L723).
    - Hàm này kiểm tra phiên đang ở `LISTENING`, chưa `finishing`, căn chẵn 2 byte (`even_len = len(pcm_data) & ~1`), kiểm tra không vượt quá **1 MiB/frame** (`MAX_AUDIO_FRAME_BYTES`) và tổng hàng đợi không vượt **960 KB** (`MAX_AUDIO_QUEUE_BYTES`, ~30 giây).
    - Nếu Smart Turn sẵn sàng, lưu bản sao vào cửa sổ trượt tối đa ~8 giây ([`turn.buffer_audio(pcm)`](../backend/voice.py#L100-L105), mặc định `256.000` byte).
    - Đẩy gói vào cuối hàng đợi: `turn.audio_queue.put_nowait(pcm)`.
 4. **Task nền kết nối STT và xả hàng đợi (`voice.py` → `services.py`):**
 
-   - Task [`_run_stt_turn()`](../backend/voice.py#L514-L540) (đã spawn từ bước mở lượt) gọi [`STTClient.connect()`](../backend/services.py#L239-L270) (có cơ chế retry tối đa 2 lần với backoff `0,5s → 1,0s` trong tổng ngân sách `10s`).
-   - [`_connect_once()`](../backend/services.py#L200-L236) mở WebSocket thứ hai tới Qwen3-ASR, chạy nền [`_recv_loop()`](../backend/services.py#L142-L170), gửi gói JSON `{"type": "start", "sample_rate": 16000, "encoding": "pcm_s16le", "vad": "silero", ...}` và chờ server STT báo `ready`.
+   - Task [`_run_stt_turn()`](../backend/voice.py#L529-L555) (đã spawn từ bước mở lượt) gọi [`STTClient.connect()`](../backend/services.py#L284-L316) (có cơ chế retry tối đa 2 lần với backoff `0,5s → 1,0s` trong tổng ngân sách `10s`).
+   - [`_connect_once()`](../backend/services.py#L245-L281) mở WebSocket thứ hai tới Qwen3-ASR, chạy nền [`_recv_loop()`](../backend/services.py#L183-L215), gửi gói JSON `{"type": "start", "sample_rate": 16000, "encoding": "pcm_s16le", "vad": "silero", ...}` và chờ server STT báo `ready`.
    - Khi nhận `ready`: đặt `turn.stt_ready = True`, bật thêm 2 task nền:
-     - [`_forward_stt()`](../backend/voice.py#L643-L651): lắng nghe chữ tạm (`partial`) và tín hiệu giọng nói (`vad`) từ STT.
-     - [`_watch_no_speech_timeout()`](../backend/voice.py#L587-L601): đếm ngược `12` giây phòng trường hợp mở mic mà không nói gì.
-   - Sau đó vòng lặp `while (chunk := await turn.audio_queue.get()) is not None:` ([voice.py:527–531](../backend/voice.py#L527-L531)) rút từng gói PCM theo đúng thứ tự FIFO và gửi đi bằng [`stt.send_audio(chunk)`](../backend/services.py#L272-L280).
+     - [`_forward_stt()`](../backend/voice.py#L659-L667): lắng nghe chữ tạm (`partial`) và tín hiệu giọng nói (`vad`) từ STT.
+     - [`_watch_no_speech_timeout()`](../backend/voice.py#L602-L616): đếm ngược `12` giây phòng trường hợp mở mic mà không nói gì.
+   - Sau đó vòng lặp `while (chunk := await turn.audio_queue.get()) is not None:` ([voice.py:542–546](../backend/voice.py#L542-L546)) rút từng gói PCM theo đúng thứ tự FIFO và gửi đi bằng [`stt.send_audio(chunk)`](../backend/services.py#L318-L326).
 
 ### Chữ hiện dần trong ô “Bạn” như thế nào?
 
 1. Khi nhận dạng được một đoạn, Qwen3-ASR gửi JSON `{"type": "partial", "text": "Tôi tra cứu"}` qua WebSocket #2.
-2. [`STTClient._recv_loop()`](../backend/services.py#L142-L156) → [`_handle_message()`](../backend/services.py#L114-L130) bỏ gói đó vào `stt.event_queue`.
-3. [`_forward_stt()`](../backend/voice.py#L643-L651) đọc `stt.events()` → gọi [`_handle_stt_event()`](../backend/voice.py#L623-L634):
+2. [`STTClient._recv_loop()`](../backend/services.py#L183-L197) → [`_handle_message()`](../backend/services.py#L155-L171) bỏ gói đó vào `stt.event_queue`.
+3. [`_forward_stt()`](../backend/voice.py#L659-L667) đọc `stt.events()` → gọi [`_handle_stt_event()`](../backend/voice.py#L638-L649):
    - Lưu lại `turn.last_partial_text = text` (dùng làm dự phòng nếu lúc chốt câu bị timeout).
    - Nếu `text` khác rỗng: đánh dấu `turn.has_speech = True`, cập nhật `last_speech_time`, và **hủy `no_speech_task`** (vì bạn đã bắt đầu nói).
    - Gửi `transcript.partial` qua WebSocket #1 về trình duyệt.
@@ -269,34 +269,34 @@ flowchart TD
 Chi tiết từng đường dẫn:
 
 1. **Bấm nút “Gửi” (chủ động):**
-   [`btnFinish.onclick`](../frontend/app.js#L386-L395) tắt `recording`, gọi [`audio.flush()`](../frontend/audio.js#L387-L414) để yêu cầu `MicProcessor` đẩy nốt vài chục mili-giây âm thanh lẻ cuối câu (có timer dự phòng `500 ms`), rồi mới gửi `{"type": "turn.finish", "turn_id": ...}` → [`handle_event()`](../backend/voice.py#L773-L774) → `finish_turn()`.
+   [`btnFinish.onclick`](../frontend/app.js#L386-L395) tắt `recording`, gọi [`audio.flush()`](../frontend/audio.js#L387-L414) để yêu cầu `MicProcessor` đẩy nốt vài chục mili-giây âm thanh lẻ cuối câu (có timer dự phòng `500 ms`), rồi mới gửi `{"type": "turn.finish", "turn_id": ...}` → [`handle_event()`](../backend/voice.py#L789-L790) → `finish_turn()`.
 2. **Tự động phát hiện dứt câu (Silero VAD ở STT + Smart Turn v3.2 ở Backend):**
-   - Khi bạn đang nói, STT gửi `vad: speech_started` → [`_handle_vad()`](../backend/voice.py#L603-L610) đặt `is_vad_speaking = True`, `has_speech = True` và hủy các watcher chờ chốt câu.
-   - Khi bạn ngừng nói, STT gửi `vad: speech_ended` → [`_handle_vad()`](../backend/voice.py#L611-L621) đặt `is_vad_speaking = False` và chạy nền [`_run_smart_turn()`](../backend/voice.py#L553-L585).
-   - `_run_smart_turn()` kiểm tra theo **3 mốc giãn dần**: sau `0,3s`, sau thêm `0,7s` (tổng `1,0s`) và sau thêm `1,0s` (tổng `2,0s`). Ở mỗi mốc, nó lấy tối đa 8 giây âm thanh cuối qua `turn.get_audio()`, chạy [`smart_turn_detector.predict()`](../backend/services.py#L571-L588) (timeout `3,0s`). Nếu xác suất `prob >= 0,70` và bạn chưa nói tiếp → gọi `finish_turn()`.
+   - Khi bạn đang nói, STT gửi `vad: speech_started` → [`_handle_vad()`](../backend/voice.py#L618-L625) đặt `is_vad_speaking = True`, `has_speech = True` và hủy các watcher chờ chốt câu.
+   - Khi bạn ngừng nói, STT gửi `vad: speech_ended` → [`_handle_vad()`](../backend/voice.py#L626-L636) đặt `is_vad_speaking = False` và chạy nền [`_run_smart_turn()`](../backend/voice.py#L568-L600).
+   - `_run_smart_turn()` kiểm tra theo **3 mốc giãn dần**: sau `0,3s`, sau thêm `0,7s` (tổng `1,0s`) và sau thêm `1,0s` (tổng `2,0s`). Ở mỗi mốc, nó lấy tối đa 8 giây âm thanh cuối qua `turn.get_audio()`, chạy [`smart_turn_detector.predict()`](../backend/services.py#L632-L649) (timeout `3,0s`). Nếu xác suất `prob >= 0,70` và bạn chưa nói tiếp → gọi `finish_turn()`.
 3. **Dự phòng im lặng sau khi đã nói (`is_silence_timeout()`):**
-   Mỗi khi nhận thêm khung âm thanh, [`handle_audio_frame()`](../backend/voice.py#L706-L707) kiểm tra [`is_silence_timeout()`](../backend/voice.py#L653-L664). Nếu đã có tiếng nói (`has_speech`) mà im lặng quá `5,0s` (khi có Smart Turn) hoặc `1,5s` (khi không nạp được model Smart Turn) thì tự chốt lượt. *(Nếu STT bị kẹt cờ `is_vad_speaking = True` không gửi `speech_ended`, ngưỡng tự nới lên `max(8.0, base * 2)` giây để tránh treo).*
+   Mỗi khi nhận thêm khung âm thanh, [`handle_audio_frame()`](../backend/voice.py#L722-L723) kiểm tra [`is_silence_timeout()`](../backend/voice.py#L669-L680). Nếu đã có tiếng nói (`has_speech`) mà im lặng quá `5,0s` (khi có Smart Turn) hoặc `1,5s` (khi không nạp được model Smart Turn) thì tự chốt lượt. *(Nếu STT bị kẹt cờ `is_vad_speaking = True` không gửi `speech_ended`, ngưỡng tự nới lên `max(8.0, base * 2)` giây để tránh treo).*
 4. **Không nói gì từ đầu (`_watch_no_speech_timeout()`):**
-   Nếu sau `12,0s` từ lúc `stt_ready` mà vẫn `has_speech == False`, [`_watch_no_speech_timeout()`](../backend/voice.py#L587-L599) gọi [`cancel_turn()`](../backend/voice.py#L750-L760) đưa phiên về `IDLE` (không gọi LLM). Trình duyệt thấy chuyển `listening → idle` sẽ gọi `teardownCallState()` tắt cuộc gọi ([app.js:278–280](../frontend/app.js#L278-L280)).
+   Nếu sau `12,0s` từ lúc `stt_ready` mà vẫn `has_speech == False`, [`_watch_no_speech_timeout()`](../backend/voice.py#L602-L614) gọi [`cancel_turn()`](../backend/voice.py#L766-L776) đưa phiên về `IDLE` (không gọi LLM). Trình duyệt thấy chuyển `listening → idle` sẽ gọi `teardownCallState()` tắt cuộc gọi ([app.js:278–280](../frontend/app.js#L278-L280)).
 
 ### Điểm dễ bị lạc khi đọc code: `finish_turn()` không gọi LLM trực tiếp
 
-Nếu bạn đọc [`finish_turn()` ở voice.py:735–748](../backend/voice.py#L735-L748), bạn sẽ thấy hàm kết thúc rất sớm và không hề gọi LLM. Lý do là luồng dữ liệu được dẫn tiếp qua **dấu hiệu kết thúc `None` (sentinel)** trên `turn.audio_queue`:
+Nếu bạn đọc [`finish_turn()` ở voice.py:751–764](../backend/voice.py#L751-L764), bạn sẽ thấy hàm kết thúc rất sớm và không hề gọi LLM. Lý do là luồng dữ liệu được dẫn tiếp qua **dấu hiệu kết thúc `None` (sentinel)** trên `turn.audio_queue`:
 
-1. **`finish_turn()` chỉ đóng van thu âm ([voice.py:745–748](../backend/voice.py#L745-L748)):**
+1. **`finish_turn()` chỉ đóng van thu âm ([voice.py:761–764](../backend/voice.py#L761-L764)):**
    - Đặt `turn.finishing = True` (từ đây `handle_audio_frame` bỏ qua mọi gói micro đến thêm).
    - Hủy các watcher (`smart_turn_task`, `no_speech_task`).
    - Gọi `set_state(VoiceState.THINKING)` → trình duyệt nhận `voice.state("thinking")` và tắt `recording`.
    - Thả `None` vào cuối `turn.audio_queue`.
-2. **`_run_stt_turn()` xả nốt âm thanh rồi chốt văn bản ([voice.py:527–540](../backend/voice.py#L527-L540)):**
+2. **`_run_stt_turn()` xả nốt âm thanh rồi chốt văn bản ([voice.py:542–555](../backend/voice.py#L542-L555)):**
    - Vòng `while` gửi hết tất cả khung PCM đứng trước `None` lên STT. Khi rút trúng `None`, vòng lặp thoát sạch sẽ.
-   - Dừng `_forward_stt`, gọi [`_finish_stt()`](../backend/voice.py#L483-L496) → [`stt.finish()`](../backend/services.py#L289-L316) gửi `{"type": "finish"}`, chờ tối đa `5,0s` lấy `final_text` rồi **đóng kết nối WebSocket STT**.
+   - Dừng `_forward_stt`, gọi [`_finish_stt()`](../backend/voice.py#L498-L511) → [`stt.finish()`](../backend/services.py#L335-L362) gửi `{"type": "finish"}`, chờ tối đa `5,0s` lấy `final_text` rồi **đóng kết nối WebSocket STT**.
    - *Cơ chế cứu hộ:* nếu STT trả rỗng hoặc bị `STT_TIMEOUT` nhưng trước đó đã nhận được `last_partial_text`, `_finish_stt()` lấy ngay bản nhận dạng tạm gần nhất đó.
-3. **`_respond()` chốt câu hỏi và rẽ 3 nhánh ([voice.py:498–511](../backend/voice.py#L498-L511)):**
+3. **`_respond()` chốt câu hỏi và rẽ 3 nhánh ([voice.py:513–526](../backend/voice.py#L513-L526)):**
    - Gửi `transcript.final` về trình duyệt để chốt ô **Bạn**.
-   - Nếu `final_text` **rỗng** → gọi [`_speak_prompt()`](../backend/voice.py#L456-L465) đọc *"Tôi chưa nghe rõ, bạn vui lòng nói lại nhé."* (không gọi LLM, không lưu lịch sử).
+   - Nếu `final_text` **rỗng** → gọi [`_speak_prompt()`](../backend/voice.py#L471-L480) đọc *"Tôi chưa nghe rõ, bạn vui lòng nói lại nhé."* (không gọi LLM, không lưu lịch sử).
    - Nếu chỉ là **từ đệm** qua [`is_filler()`](../backend/text_processing.py#L25-L27) (như *"ừm"*, *"ờm"*, *"à"*) → gọi `_speak_prompt()` đọc *"Tôi đang lắng nghe, bạn hãy nói rõ câu hỏi hoặc yêu cầu nhé."* (không gọi LLM, không lưu lịch sử).
-   - Nếu có **câu hỏi thật** → gọi [`_run_pipeline(turn_id, final_text)`](../backend/voice.py#L467-L481).
+   - Nếu có **câu hỏi thật** → gọi [`_run_pipeline(turn_id, final_text)`](../backend/voice.py#L482-L496).
 
 ---
 
@@ -304,7 +304,7 @@ Nếu bạn đọc [`finish_turn()` ở voice.py:735–748](../backend/voice.py#
 
 **Góc nhìn người dùng:** Chữ hiện dần từng cụm từ trong ô **Bot**. Chỉ cần câu đầu tiên hiện xong, loa lập tức cất tiếng (trạng thái chuyển sang **Bot đang nói...**) trong khi các câu sau vẫn đang tiếp tục chạy chữ. Nếu LLM nghĩ lâu hơn 2,5 giây mà chưa xong câu đầu, bot sẽ đọc một câu đệm chờ ngắn.
 
-[`_run_pipeline()` ở voice.py:467–481](../backend/voice.py#L467-L481) dùng `asyncio.TaskGroup` để chạy **đồng thời 3 tác vụ**, nối với nhau bằng một hàng đợi câu văn bản `queue = asyncio.Queue(maxsize=8)` và một cờ tín hiệu `first_sentence_event`:
+[`_run_pipeline()` ở voice.py:482–496](../backend/voice.py#L482-L496) dùng `asyncio.TaskGroup` để chạy **đồng thời 3 tác vụ**, nối với nhau bằng một hàng đợi câu văn bản `queue = asyncio.Queue(maxsize=8)` và một cờ tín hiệu `first_sentence_event`:
 
 ```mermaid
 flowchart LR
@@ -326,31 +326,31 @@ flowchart LR
 
 ### Nhiệm vụ của từng tác vụ
 
-1. **Task 1 — Sinh câu trả lời & tách câu ([`_produce_llm()`](../backend/voice.py#L344-L383)):**
+1. **Task 1 — Sinh câu trả lời & tách câu ([`_produce_llm()`](../backend/voice.py#L353-L395)):**
 
-   - Gọi [`build_messages()`](../backend/voice.py#L269-L274) ghép `[system prompt] + [lịch sử tối đa 8 cặp gần nhất] + [câu hỏi hiện tại]`, rồi mở HTTP SSE stream qua [`services.llm_stream()`](../backend/services.py#L380-L408) (hàm [`_parse_sse_delta()`](../backend/services.py#L345-L362) trích `choices[0].delta.content`).
+   - Gọi [`build_messages()`](../backend/voice.py#L269-L274) ghép `[system prompt] + [lịch sử tối đa 8 cặp gần nhất] + [câu hỏi hiện tại]`, rồi mở HTTP SSE stream qua [`services.llm_stream()`](../backend/services.py#L430-L465) (hàm [`_parse_sse_delta()`](../backend/services.py#L391-L412) trích `choices[0].delta.content`).
    - **Kênh hiển thị (nguyên văn):** Mỗi mảnh `delta` được gửi ngay về trình duyệt bằng `assistant.text.delta` → [app.js:222–227](../frontend/app.js#L222-L227) nối tiếp vào ô **Bot**.
    - **Kênh âm thanh (đã xử lý đọc thoại):** Song song đó, từng `delta` đi vào [`TTSStreamer.feed(delta)`](../backend/text_processing.py#L421-L433):
      - Tách câu theo dấu kết câu / xuống dòng (tránh cắt nhầm tại `TP.`, `v.v.`, `1.`, `...`).
      - Nếu gặp **bảng Markdown**, **khối code/biểu đồ** (`` ```...``` ``) hoặc **ảnh** (`![...](...)`) → [`_handle_block()`](../backend/text_processing.py#L380-L394) (bảng, biểu đồ) và [`_emit()`](../backend/text_processing.py#L396-L409) (ảnh) thay phần đọc bằng câu nhắc nhìn màn hình *(trong khi ô Bot vẫn hiện đầy đủ)*.
      - Làm sạch ký hiệu Markdown ([`clean_md()`](../backend/text_processing.py#L55-L63)), gom câu quá ngắn (`< 8` ký tự), chuẩn hóa phát âm tiếng Việt ([`normalize_tts()`](../backend/text_processing.py#L310-L316): tên dịch vụ VNPost, ngày giờ, số điện thoại, kích thước, tiền tệ, mã vận đơn) và cắt đoạn tối đa `450` ký tự ([`split_tts()`](../backend/text_processing.py#L319-L334)).
      - Ngay khi có câu đầu tiên: bật `first_sentence_event.set()` để dừng bộ đếm câu đệm chờ, rồi đưa `(sentence, False)` vào `queue`.
-   - **Khi LLM viết xong ([`_finalize_llm()`](../backend/voice.py#L325-L342)):** Đẩy nốt phần chữ còn đọng trong `TTSStreamer`, gửi `assistant.text.done`, **lưu cặp `(user, assistant)` vào `session.history`** (chỉ lưu khi LLM hoàn tất trọn vẹn), rồi thả `None` vào cuối `queue` để báo hết câu.
-2. **Task 2 — Câu đệm chờ khi LLM phản hồi chậm ([`_maybe_enqueue_thinking_ack()`](../backend/voice.py#L385-L405)):**
+   - **Khi LLM viết xong ([`_finalize_llm()`](../backend/voice.py#L334-L351)):** Đẩy nốt phần chữ còn đọng trong `TTSStreamer`, gửi `assistant.text.done`, **lưu cặp `(user, assistant)` vào `session.history`** (chỉ lưu khi LLM hoàn tất trọn vẹn), rồi thả `None` vào cuối `queue` để báo hết câu.
+2. **Task 2 — Câu đệm chờ khi LLM phản hồi chậm ([`_maybe_enqueue_thinking_ack()`](../backend/voice.py#L397-L417)):**
 
    - Theo dõi `first_sentence_event` qua tối đa **2 nấc**:
      - Nấc 1 (mặc định sau `2,5` giây): đẩy *"Dạ, bạn chờ tôi một chút để kiểm tra thông tin nhé."* vào `queue` với cờ `is_ack = True`.
      - Nấc 2 (sau thêm `5,0` giây nữa): đẩy *"Hệ thống đang tra cứu tài liệu chi tiết, bạn vui lòng chờ thêm vài giây nữa nhé."* vào `queue`.
-   - Câu đệm **không** hiện chữ trên màn hình, **không** lưu vào lịch sử, và nếu dịch vụ TTS lỗi đúng lúc đọc câu đệm thì chỉ ghi log cảnh báo chứ không làm hỏng câu trả lời chính ([voice.py:421–424](../backend/voice.py#L421-L424)).
-3. **Task 3 — Đọc từng câu thành âm thanh ([`_stream_tts()`](../backend/voice.py#L427-L454)):**
+   - Câu đệm **không** hiện chữ trên màn hình, **không** lưu vào lịch sử, và nếu dịch vụ TTS lỗi đúng lúc đọc câu đệm thì chỉ ghi log cảnh báo chứ không làm hỏng câu trả lời chính ([voice.py:433–436](../backend/voice.py#L433-L436)).
+3. **Task 3 — Đọc từng câu thành âm thanh ([`_stream_tts()`](../backend/voice.py#L439-L469)):**
 
    - Rút từng `(sentence, is_ack)` từ `queue` cho đến khi gặp `None`.
-   - Gọi [`_stream_sentence_audio()`](../backend/voice.py#L407-L425) → [`services.tts_stream(sentence)`](../backend/services.py#L465-L493) gửi HTTP POST tới ZeroTTS.
-   - ZeroTTS trả về luồng WAV; [`_iter_wav_pcm()`](../backend/services.py#L440-L462) và [`_strip_wav_header()`](../backend/services.py#L414-L437) tự động bóc header `RIFF/WAVE`, đọc đúng `sample_rate` thực tế (thường `48.000 Hz`) và giữ `leftover` 1 byte giữa các gói mạng để mỗi mảnh PCM 16-bit luôn chẵn byte.
+   - Gọi [`_stream_sentence_audio()`](../backend/voice.py#L419-L437) → [`services.tts_stream(sentence)`](../backend/services.py#L522-L554) gửi HTTP POST tới ZeroTTS.
+   - ZeroTTS trả về luồng WAV; [`_iter_wav_pcm()`](../backend/services.py#L497-L519) và [`_strip_wav_header()`](../backend/services.py#L471-L494) tự động bóc header `RIFF/WAVE`, đọc đúng `sample_rate` thực tế (thường `48.000 Hz`) và giữ `leftover` 1 byte giữa các gói mạng để mỗi mảnh PCM 16-bit luôn chẵn byte.
    - Khi nhận mảnh âm thanh đầu tiên: chuyển trạng thái từ `THINKING` sang `SPEAKING` (gửi `voice.state`), rồi với mỗi mảnh gọi [`emit_audio_chunk()`](../backend/voice.py#L192-L214).
-   - Khi gặp `None` kết thúc hàng đợi ([voice.py:442–449](../backend/voice.py#L442-L449)): nếu đã phát tiếng (`SPEAKING`) thì gửi `assistant.audio.done`; nếu toàn bộ lượt không sinh ra âm thanh nào (`THINKING`) thì đưa về `IDLE`.
+   - Khi gặp `None` kết thúc hàng đợi ([voice.py:454–461](../backend/voice.py#L454-L461)): nếu đã phát tiếng (`SPEAKING`) thì gửi `assistant.audio.done`; nếu toàn bộ lượt không sinh ra âm thanh nào (`THINKING`) thì đưa về `IDLE`.
 
-> **Xử lý lỗi trong `TaskGroup` (Fail-fast):** Nếu LLM hoặc TTS chính gặp lỗi, `TaskGroup` lập tức hủy các task còn lại trong nhóm, xả sạch `queue` và gọi [`_fail_from_exc()`](../backend/voice.py#L303-L322) → gửi `playback.stop`, `session.error` và chuyển sang trạng thái `ERROR`.
+> **Xử lý lỗi trong `TaskGroup` (Fail-fast):** Nếu LLM hoặc TTS chính gặp lỗi, `TaskGroup` lập tức hủy các task còn lại trong nhóm, xả sạch `queue` và gọi [`_fail_from_exc()`](../backend/voice.py#L303-L331) → gửi `playback.stop`, `session.error` và chuyển sang trạng thái `ERROR`.
 
 ---
 
@@ -377,7 +377,7 @@ flowchart LR
 4. **[Trình duyệt → Backend] Báo phát xong (`playback.done`) → về `idle`:**
 
    - `queueNextTurn(true)` gửi `{"type": "playback.done", "turn_id": ...}`.
-   - Backend nhận tại [`handle_event()` → `complete_playback()`](../backend/voice.py#L762-L778) và gọi `set_state(VoiceState.IDLE)`.
+   - Backend nhận tại [`handle_event()` → `complete_playback()`](../backend/voice.py#L778-L794) và gọi `set_state(VoiceState.IDLE)`.
 5. **[Trình duyệt] Đợi 600 ms rồi tự động mở lượt mới:**
 
    - Ngay trong `queueNextTurn()`, client hẹn giờ `autoListenTimer = setTimeout(..., 600)` ([app.js:333–338](../frontend/app.js#L333-L338)). Trong 600 ms này giao diện hiện **Chờ nghe tiếp...**.
@@ -404,7 +404,7 @@ Micro luôn chạy **1 chế độ duy nhất** trong suốt cuộc gọi, nên 
    - Gọi [`stopPlayback()`](../frontend/app.js#L321-L325) cắt tiếng loa ngay tại chỗ (giảm `ttsGain` về 0, mute `<audio>`, dừng mọi `playingSources`).
    - Gọi [`openTurnWithPreRoll({ type: "turn.interrupt", turn_id: targetTurnId }, preRollPcm)`](../frontend/app.js#L293-L304): đánh dấu `ignoredTurnId = currentTurnId` (để bỏ qua mọi gói chữ/âm thanh trễ của lượt cũ trong [`shouldIgnoreEvent()`](../frontend/app.js#L118-L130)), bật `waitingForListening = true` và `recording = true`, gửi `turn.interrupt`, rồi đẩy nối đuôi ngay **416 ms âm thanh pre-roll** (chia thành các khung 3.200 byte) cùng tiếng micro đang nói tiếp.
 3. **Backend hủy lượt cũ và mở lượt mới (`voice.py`):**
-   [`interrupt_turn()`](../backend/voice.py#L727-L733) gọi `_open_listening_turn(emit_stop_playback=True)`: hủy toàn bộ task LLM/TTS của lượt cũ (`active_tasks`), đóng stream HTTP/STT cũ, **giữ nguyên kết nối WebSocket và lịch sử hội thoại**, phát `playback.stop` (lượt cũ) + `voice.state("listening")` (lượt mới), và đưa toàn bộ gói pre-roll vừa đến vào `audio_queue` của lượt mới để nhận dạng trọn vẹn từ đầu câu nói chen!
+   [`interrupt_turn()`](../backend/voice.py#L743-L749) gọi `_open_listening_turn(emit_stop_playback=True)`: hủy toàn bộ task LLM/TTS của lượt cũ (`active_tasks`), đóng stream HTTP/STT cũ, **giữ nguyên kết nối WebSocket và lịch sử hội thoại**, phát `playback.stop` (lượt cũ) + `voice.state("listening")` (lượt mới), và đưa toàn bộ gói pre-roll vừa đến vào `audio_queue` của lượt mới để nhận dạng trọn vẹn từ đầu câu nói chen!
 
 *(Lưu ý về lịch sử khi bị ngắt lời: nếu lượt cũ bị ngắt **trước** khi LLM sinh xong thì cặp hỏi đáp đó không lưu vào `history`; nếu LLM đã hoàn tất và chỉ đang đọc TTS thì cặp hội thoại đã được lưu ở `_finalize_llm()` vẫn được giữ lại.)*
 
@@ -412,8 +412,8 @@ Micro luôn chạy **1 chế độ duy nhất** trong suốt cuộc gọi, nên 
 
 | Thao tác | Nơi bắt đầu ở Frontend | Sự kiện gửi Backend | Xử lý ở Backend | WebSocket & Lịch sử (`history`) |
 | --- | --- | --- | --- | --- |
-| **Nói chen (Barge-in)** | [`drainVadQueue()`](../frontend/audio.js#L433-L452) → [`handleBargeIn()`](../frontend/app.js#L306-L314) | `turn.interrupt` + pre-roll PCM | [`interrupt_turn()`](../backend/voice.py#L727-L733) hủy task lượt cũ, mở `TurnState` mới (`LISTENING`). | **Giữ nguyên** cả kết nối lẫn lịch sử. |
-| **Bấm “Dừng nói”** | [`btnStop.onclick`](../frontend/app.js#L396-L401) → `teardownCallState()` tắt micro và loa | `session.cancel` | [`cancel_turn()`](../backend/voice.py#L750-L760) hủy lượt hiện tại, gửi `playback.stop`, về `IDLE`. | **Giữ nguyên** kết nối và lịch sử (chỉ dừng cuộc gọi). |
+| **Nói chen (Barge-in)** | [`drainVadQueue()`](../frontend/audio.js#L433-L452) → [`handleBargeIn()`](../frontend/app.js#L306-L314) | `turn.interrupt` + pre-roll PCM | [`interrupt_turn()`](../backend/voice.py#L743-L749) hủy task lượt cũ, mở `TurnState` mới (`LISTENING`). | **Giữ nguyên** cả kết nối lẫn lịch sử. |
+| **Bấm “Dừng nói”** | [`btnStop.onclick`](../frontend/app.js#L396-L401) → `teardownCallState()` tắt micro và loa | `session.cancel` | [`cancel_turn()`](../backend/voice.py#L766-L776) hủy lượt hiện tại, gửi `playback.stop`, về `IDLE`. | **Giữ nguyên** kết nối và lịch sử (chỉ dừng cuộc gọi). |
 | **Bấm “Hội thoại mới”** | [`btnReset.onclick`](../frontend/app.js#L402-L408) → `teardownCallState()` → [`connect()`](../frontend/app.js#L132-L146) | Đóng WebSocket cũ, mở WebSocket mới | Khối `finally` ở [main.py:96–97](../backend/main.py#L96-L97) gọi [`session.close()`](../backend/voice.py#L251-L258), sau đó tạo `VoiceSession` mới. | **Tạo kết nối mới**, **xóa sạch lịch sử cũ**. |
 
 ---
@@ -469,14 +469,14 @@ Trình duyệt gửi → Backend                    Backend gửi → Trình duy
 | Backend tạo phiên khi nào? | [backend/main.py:79](../backend/main.py#L79) | `websocket`, bước qua dòng này xem `session.session_id` |
 | Nút bấm vừa gửi JSON gì lên server? | [frontend/app.js:101](../frontend/app.js#L101) | `str` |
 | Server phân loại gói text hay binary ở đâu? | [backend/main.py:53](../backend/main.py#L53) | `message` (xem khóa `"text"` hay `"bytes"`) |
-| Ai đã quyết định chốt câu nói? | [backend/voice.py:745](../backend/voice.py#L745) | Xem **Call Stack** (`handle_event`, `_run_smart_turn`, hay `handle_audio_frame`) và `turn.turn_id` |
-| Câu hỏi cuối cùng đưa vào LLM là gì? | [backend/voice.py:511](../backend/voice.py#L511) | `final_text` |
-| Câu nào được tách ra gửi cho TTS? | [backend/voice.py:368](../backend/voice.py#L368) | `sentence` |
+| Ai đã quyết định chốt câu nói? | [backend/voice.py:761](../backend/voice.py#L761) | Xem **Call Stack** (`handle_event`, `_run_smart_turn`, hay `handle_audio_frame`) và `turn.turn_id` |
+| Câu hỏi cuối cùng đưa vào LLM là gì? | [backend/voice.py:526](../backend/voice.py#L526) | `final_text` |
+| Câu nào được tách ra gửi cho TTS? | [backend/voice.py:377](../backend/voice.py#L377) | `sentence` |
 | Trình duyệt phát mảnh âm thanh ở đâu? | [frontend/app.js:186](../frontend/app.js#L186) | `meta.turn_id`, `meta.chunk_id`, `ev.data.byteLength` |
 
 ### Mẹo debug không cần micro và không sợ hết timeout
 
-Khi dừng lâu ở breakpoint trong lúc thu âm thật, kết nối STT có thể hết thời gian chờ (`STT_TIMEOUT` / `CONNECTION_CLOSED`). Nếu bạn muốn chạy từng dòng Python thật chậm mà không cần micro hay dịch vụ mạng thật, hãy mở và debug trực tiếp bài kiểm thử [`test_normal_turn_lifecycle_and_pairwise_history`](../tests/test_backend.py#L573-L619) — nơi STT, LLM và TTS đã được giả lập trọn vẹn:
+Khi dừng lâu ở breakpoint trong lúc thu âm thật, kết nối STT có thể hết thời gian chờ (`STT_TIMEOUT` / `CONNECTION_CLOSED`). Nếu bạn muốn chạy từng dòng Python thật chậm mà không cần micro hay dịch vụ mạng thật, hãy mở và debug trực tiếp bài kiểm thử [`test_normal_turn_lifecycle_and_pairwise_history`](../tests/test_backend.py#L654-L700) — nơi STT, LLM và TTS đã được giả lập trọn vẹn:
 
 ```powershell
 uv run python -m pytest tests/test_backend.py -k test_normal_turn_lifecycle_and_pairwise_history -v
